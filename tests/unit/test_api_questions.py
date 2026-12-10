@@ -444,3 +444,51 @@ async def test_error_response_generates_trace_id_when_header_missing() -> None:
     assert response.status_code == 422
     assert response.json()["traceId"] == response.headers["X-Trace-Id"]
     assert response.headers["X-Trace-Id"]
+
+
+# --- lifespan: LLM 워밍업 실패가 기동을 막지 않는다 ---
+
+
+class _FakePool:
+    def __init__(self) -> None:
+        self.closed = False
+
+    async def open(self, **kwargs) -> None:
+        return None
+
+    async def close(self) -> None:
+        self.closed = True
+
+
+class _FakeSentenceTransformerEmbedder(FakeEmbedder):
+    def __init__(self, model_name: str) -> None:
+        super().__init__()
+
+
+async def test_lifespan_starts_even_if_llm_warm_up_fails(monkeypatch, caplog) -> None:
+    import app.main as app_main
+
+    warm_up_calls: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        warm_up_calls.append(json.loads(request.content)["model"])
+        raise httpx.ConnectError("connection refused", request=request)
+
+    llm_client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    llm = OllamaAdapter("http://ollama.test", "test-model", 2.0, client=llm_client)
+    pool = _FakePool()
+    monkeypatch.setattr(app_main, "create_pool", lambda settings: pool)
+    monkeypatch.setattr(app_main, "SentenceTransformerEmbedder", _FakeSentenceTransformerEmbedder)
+    monkeypatch.setattr(app_main, "create_llm_adapter", lambda settings: llm)
+
+    application = create_app(lifespan=app_main.lifespan)
+    with caplog.at_level("INFO"):
+        async with application.router.lifespan_context(application):
+            assert isinstance(application.state.question_service, QuestionService)
+    await llm_client.aclose()
+
+    assert warm_up_calls == ["test-model"]
+    assert pool.closed
+    messages = [r.getMessage() for r in caplog.records]
+    assert "LLM 워밍업 실패" in messages
+    assert "lifespan startup complete" in messages

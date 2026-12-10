@@ -1,7 +1,8 @@
 """FastAPI 앱. `uvicorn app.main:app`.
 
 - 로깅은 create_app 시점에 설정한다(uvicorn이 자체 log_config를 먼저 적용하므로).
-- lifespan: DB 풀 → 임베딩 모델(로드·워밍업) → 저장소 → LLM Adapter → QuestionService.
+- lifespan: DB 풀 → 임베딩 모델(로드·워밍업) → 저장소 → LLM Adapter(생성·워밍업) → QuestionService.
+  LLM 워밍업 실패는 기동을 막지 않는다(WARNING 로그). `LLM_PROVIDER=fake`면 워밍업하지 않는다.
   모델은 여기서 한 번만 로드한다. 종료 시 LLM Adapter·풀을 닫는다.
 - 미들웨어 순서(바깥→안): TraceIdMiddleware → UnhandledErrorMiddleware → 라우터.
 """
@@ -20,7 +21,7 @@ from app.core.config import get_settings
 from app.core.logging import configure_logging
 from app.core.trace import TraceIdMiddleware
 from app.db.pool import create_pool
-from app.llm.factory import create_llm_adapter
+from app.llm.factory import create_llm_adapter, warm_up_llm_adapter
 from app.questions.service import QuestionService
 from app.rag.embedder import SentenceTransformerEmbedder
 from app.rag.repository import PgKnowledgeRepository
@@ -66,6 +67,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         llm = create_llm_adapter(settings)
         stack.push_async_callback(llm.aclose)
         logger.info("lifespan llm adapter created", extra={"llmProvider": settings.llm_provider})
+        await warm_up_llm_adapter(llm)
 
         app.state.question_service = QuestionService(
             repository,

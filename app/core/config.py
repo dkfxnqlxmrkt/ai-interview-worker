@@ -34,6 +34,11 @@ class Settings(BaseSettings):
     llm_model: str = "qwen2.5:3b"
     # Core API 응답 타임아웃(15초)보다 짧게 둔다
     llm_timeout_seconds: float = Field(default=8.0, gt=0, lt=15)
+    # 답변 채점(evaluate_answer)은 Kafka Consumer가 비동기로 호출하므로 15초 한도와 무관하다.
+    # CPU 소형 모델 실측: 출력 ~180토큰, 9~22초 (2026-12-10, qwen2.5:3b, 12코어)
+    llm_evaluation_timeout_seconds: float = Field(default=60.0, gt=0, le=300)
+    # Ollama가 유휴 후 모델을 내리지 않도록 유지하는 시간 (Ollama keep_alive 형식, 예: "30m", "-1")
+    llm_keep_alive: str = "30m"
 
     # RAG
     rag_candidate_limit: int = Field(default=10, ge=1, le=100)

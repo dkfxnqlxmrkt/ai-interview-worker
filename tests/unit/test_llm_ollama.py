@@ -8,6 +8,7 @@ import time
 import httpx
 import pytest
 
+from app.core.config import Settings
 from app.core.enums import Experience, Occupation
 from app.llm.base import (
     AnswerEvaluation,
@@ -183,17 +184,6 @@ async def test_aclose_closes_only_owned_client():
     assert owned._client.is_closed
 
 
-@pytest.mark.llm
-async def test_real_ollama_follow_up():
-    """실제 Ollama 호출. `pytest -m llm`으로만 실행한다."""
-    adapter = OllamaAdapter("http://localhost:11434", MODEL, 30.0)
-    try:
-        result = await adapter.generate_follow_up(FOLLOW_UP_REQUEST)
-    finally:
-        await adapter.aclose()
-    assert 5 <= len(result.question_text) <= 300
-
-
 async def test_evaluate_answer_sends_evaluation_schema_and_returns_model():
     captured: dict = {}
 
@@ -306,24 +296,286 @@ async def test_cancellation_is_not_wrapped(caplog):
     assert records[0].llmOutcome == "cancelled"
 
 
-@pytest.mark.llm
-async def test_real_ollama_evaluate_answer():
-    """실제 Ollama 채점 호출. `pytest -m llm`으로만 실행한다.
+# --- 작업별 타임아웃·keep_alive·워밍업 ---
 
-    `OLLAMA_BASE_URL`·`LLM_MODEL` 환경변수가 있으면 그 값을 쓴다.
-    """
-    base_url = os.environ.get("OLLAMA_BASE_URL", "http://localhost:11434")
-    model = os.environ.get("LLM_MODEL", MODEL)
-    adapter = OllamaAdapter(base_url, model, 30.0)
-    started = time.perf_counter()
+
+def _slow_handler(delay: float, content: str):
+    async def handler(request: httpx.Request) -> httpx.Response:
+        await asyncio.sleep(delay)
+        return _chat_response(content)
+
+    return handler
+
+
+EVALUATION_CONTENT = '{"score": 70, "feedback": "구체적입니다.", "summary": "문서화"}'
+
+
+async def test_request_body_includes_keep_alive():
+    bodies: list[dict] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        bodies.append(body)
+        if "question_text" in body["format"]["properties"]:
+            return _chat_response('{"question_text": "규칙 문서화 후 변화는요?"}')
+        return _chat_response(EVALUATION_CONTENT)
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    adapter = OllamaAdapter(BASE_URL, MODEL, 2.0, keep_alive="30m", client=client)
+    await adapter.generate_follow_up(FOLLOW_UP_REQUEST)
+    await adapter.evaluate_answer(EVALUATION_REQUEST)
+    await client.aclose()
+    assert [b["keep_alive"] for b in bodies] == ["30m", "30m"]
+
+
+async def test_keep_alive_omitted_when_none():
+    captured: dict = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured["body"] = json.loads(request.content)
+        return _chat_response('{"question_text": "규칙 문서화 후 변화는요?"}')
+
+    adapter, client = _adapter(handler)
+    await adapter.generate_follow_up(FOLLOW_UP_REQUEST)
+    await client.aclose()
+    assert "keep_alive" not in captured["body"]
+
+
+async def test_follow_up_times_out_but_evaluation_succeeds_with_same_delay():
+    """같은 지연(0.3s)에서 꼬리질문(0.1s)은 타임아웃, 채점(2s)은 성공한다."""
+    client = httpx.AsyncClient(
+        transport=httpx.MockTransport(_slow_handler(0.3, EVALUATION_CONTENT))
+    )
+    adapter = OllamaAdapter(BASE_URL, MODEL, 0.1, evaluation_timeout_seconds=2.0, client=client)
+    with pytest.raises(LLMTimeoutError) as exc_info:
+        await adapter.generate_follow_up(FOLLOW_UP_REQUEST)
+    assert "follow_up" in str(exc_info.value)
+    result = await adapter.evaluate_answer(EVALUATION_REQUEST)
+    await client.aclose()
+    assert result.score == 70
+
+
+async def test_evaluation_times_out_with_its_own_timeout():
+    client = httpx.AsyncClient(
+        transport=httpx.MockTransport(_slow_handler(1.0, EVALUATION_CONTENT))
+    )
+    adapter = OllamaAdapter(BASE_URL, MODEL, 5.0, evaluation_timeout_seconds=0.05, client=client)
+    with pytest.raises(LLMTimeoutError) as exc_info:
+        await adapter.evaluate_answer(EVALUATION_REQUEST)
+    await client.aclose()
+    assert "evaluate_answer" in str(exc_info.value)
+
+
+async def test_httpx_request_timeout_is_set_per_operation():
+    """httpx 요청 타임아웃도 작업별 값이다 (클라이언트 기본값에 묶이지 않는다)."""
+    seen: list[dict] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request.extensions["timeout"])
+        if "question_text" in json.loads(request.content)["format"]["properties"]:
+            return _chat_response('{"question_text": "규칙 문서화 후 변화는요?"}')
+        return _chat_response(EVALUATION_CONTENT)
+
+    # 클라이언트 기본 타임아웃(1s)보다 채점 타임아웃이 길다
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler), timeout=1.0)
+    adapter = OllamaAdapter(BASE_URL, MODEL, 8.0, evaluation_timeout_seconds=60.0, client=client)
+    await adapter.generate_follow_up(FOLLOW_UP_REQUEST)
+    await adapter.evaluate_answer(EVALUATION_REQUEST)
+    await client.aclose()
+    assert seen[0]["read"] == 8.0
+    assert seen[1]["read"] == 60.0
+
+
+async def test_owned_client_default_timeout_does_not_cap_evaluation():
+    adapter = OllamaAdapter(BASE_URL, MODEL, 8.0, evaluation_timeout_seconds=60.0)
     try:
-        result = await adapter.evaluate_answer(EVALUATION_REQUEST)
+        assert adapter._client.timeout.read >= 60.0
     finally:
         await adapter.aclose()
-    elapsed = time.perf_counter() - started
 
+
+async def test_warm_up_sends_follow_up_prompt_with_one_token_and_keep_alive(caplog):
+    captured: dict = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured["url"] = str(request.url)
+        captured["body"] = json.loads(request.content)
+        # 1토큰 생성이라 content는 JSON이 아니다. 파싱하지 않아야 성공이다.
+        return _chat_response("{")
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    adapter = OllamaAdapter(BASE_URL, MODEL, 2.0, keep_alive="30m", client=client)
+    with caplog.at_level("DEBUG", logger="app.llm.ollama"):
+        assert await adapter.warm_up() is True
+    await client.aclose()
+
+    assert captured["url"] == f"{BASE_URL}/api/chat"
+    body = captured["body"]
+    assert body["model"] == MODEL
+    assert body["stream"] is False
+    assert [m["role"] for m in body["messages"]] == ["system", "user"]
+    assert all(m["content"].strip() for m in body["messages"])
+    assert body["format"] == FollowUpQuestion.model_json_schema()
+    assert body["options"]["num_predict"] == 1
+    assert body["keep_alive"] == "30m"
+    record = caplog.records[-1]
+    assert (record.levelname, record.llmOperation, record.llmOutcome) == (
+        "INFO",
+        "warm_up",
+        "success",
+    )
+    assert isinstance(record.elapsedMs, int)
+
+
+@pytest.mark.parametrize(
+    "handler",
+    [
+        lambda r: (_ for _ in ()).throw(httpx.ConnectError("refused", request=r)),
+        lambda r: (_ for _ in ()).throw(RuntimeError("unexpected")),
+        lambda r: httpx.Response(404, json={"error": "model not found"}),
+        lambda r: httpx.Response(200, content=b"not json"),
+    ],
+    ids=["connect_error", "unexpected", "http_404", "non_json"],
+)
+async def test_warm_up_failure_returns_false_without_raising(handler, caplog):
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    adapter = OllamaAdapter(BASE_URL, MODEL, 2.0, client=client)
+    with caplog.at_level("DEBUG", logger="app.llm.ollama"):
+        assert await adapter.warm_up() is False
+    await client.aclose()
+    record = caplog.records[-1]
+    assert record.levelname == "WARNING"
+    assert record.llmOperation == "warm_up"
+
+
+async def test_warm_up_does_not_limit_tokens_of_real_calls():
+    """num_predict는 워밍업 요청에만 붙는다 (payload 공유로 새지 않는다)."""
+    bodies: list[dict] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        bodies.append(json.loads(request.content))
+        return _chat_response('{"question_text": "규칙 문서화 후 변화는요?"}')
+
+    adapter, client = _adapter(handler)
+    await adapter.warm_up()
+    await adapter.generate_follow_up(FOLLOW_UP_REQUEST)
+    await client.aclose()
+    assert bodies[0]["options"]["num_predict"] == 1
+    assert "num_predict" not in bodies[1]["options"]
+
+
+def test_default_warm_up_timeout_is_60s():
+    assert OllamaAdapter(BASE_URL, MODEL, 8.0)._warm_up_timeout_seconds == 60.0
+
+
+async def test_warm_up_timeout_returns_false():
+    async def handler(request: httpx.Request) -> httpx.Response:
+        await asyncio.sleep(1)
+        return httpx.Response(200, json={"done": True})
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    adapter = OllamaAdapter(BASE_URL, MODEL, 2.0, warm_up_timeout_seconds=0.05, client=client)
+    started = time.perf_counter()
+    assert await adapter.warm_up() is False
+    await client.aclose()
+    assert time.perf_counter() - started < 0.5
+
+
+# --- 실제 Ollama (`pytest -m llm`으로만 실행) ---
+# `OLLAMA_BASE_URL`·`LLM_MODEL` 환경변수가 있으면 그 값을 쓴다.
+
+
+def _real_adapter() -> OllamaAdapter:
+    defaults = Settings.model_fields
+    return OllamaAdapter(
+        os.environ.get("OLLAMA_BASE_URL", "http://localhost:11434"),
+        os.environ.get("LLM_MODEL", MODEL),
+        # 측정은 아래 assert로 한다. 어댑터 타임아웃은 cold 상태도 견디게 넉넉히 둔다.
+        120.0,
+        evaluation_timeout_seconds=120.0,
+        keep_alive=defaults["llm_keep_alive"].default,
+    )
+
+
+# 측정 요청은 워밍업·예열 요청과 답변을 다르게 해 프롬프트 전체 캐시 적중을 피한다.
+# (시스템 프롬프트 접두 캐시는 운영에서도 적중하므로 그대로 둔다)
+MEASURED_ANSWER = "배포 일정 문제로 팀원과 갈등이 있었고 우선순위표를 만들어 일정을 재조정했습니다."
+
+
+async def _unload_model(adapter: OllamaAdapter) -> None:
+    """`keep_alive: 0`으로 모델을 내린다. (`ollama stop`과 같다)"""
+    async with httpx.AsyncClient(timeout=30.0) as client:
+        response = await client.post(
+            f"{adapter._base_url}/api/generate",
+            json={"model": adapter._model, "keep_alive": 0},
+        )
+        response.raise_for_status()
+        for _ in range(20):
+            ps = (await client.get(f"{adapter._base_url}/api/ps")).json()
+            if adapter._model not in _loaded_models(ps):
+                return
+            await asyncio.sleep(0.5)
+    pytest.fail(f"모델을 내리지 못했다: {adapter._model}")
+
+
+def _loaded_models(ps_body: dict) -> list[str]:
+    return [m.get("name") or m.get("model") for m in ps_body.get("models", [])]
+
+
+@pytest.mark.llm
+async def test_real_ollama_cold_start_warm_up_then_follow_up():
+    """모델을 내린 상태에서 warm_up() 후 곧바로 다른 답변의 꼬리질문 1회가
+    동기 한도(llm_timeout_seconds 기본값 8s) 안에 끝나야 한다."""
+    limit = Settings.model_fields["llm_timeout_seconds"].default
+    adapter = _real_adapter()
+    try:
+        await _unload_model(adapter)
+
+        started = time.perf_counter()
+        assert await adapter.warm_up() is True
+        warm_up_elapsed = time.perf_counter() - started
+        async with httpx.AsyncClient(timeout=5.0) as client:
+            loaded = _loaded_models((await client.get(f"{adapter._base_url}/api/ps")).json())
+        assert adapter._model in loaded, f"워밍업 후 /api/ps에 모델이 없다: {loaded}"
+
+        started = time.perf_counter()
+        result = await adapter.generate_follow_up(
+            FOLLOW_UP_REQUEST.model_copy(update={"answer": MEASURED_ANSWER})
+        )
+        elapsed = time.perf_counter() - started
+    finally:
+        await adapter.aclose()
+    print(
+        f"\n[llm] cold warm_up {warm_up_elapsed:.2f}s -> first follow_up {elapsed:.2f}s "
+        f"(limit {limit}s)"
+    )
+    assert 5 <= len(result.question_text) <= 300
+    assert elapsed < limit, (
+        f"워밍업({warm_up_elapsed:.2f}s) 직후 첫 꼬리질문이 {elapsed:.2f}s 걸렸다 (기준 {limit}s)"
+    )
+
+
+@pytest.mark.llm
+async def test_real_ollama_evaluate_answer():
+    """warm 상태 채점은 llm_evaluation_timeout_seconds 기본값(60s) 안에 끝나야 한다.
+
+    워밍업은 꼬리질문 프롬프트로 하므로, 채점 프롬프트는 한 번 호출해 예열한 뒤 다른 입력으로 잰다.
+    """
+    limit = Settings.model_fields["llm_evaluation_timeout_seconds"].default
+    adapter = _real_adapter()
+    try:
+        assert await adapter.warm_up() is True
+        await adapter.evaluate_answer(EVALUATION_REQUEST)
+        started = time.perf_counter()
+        result = await adapter.evaluate_answer(
+            EVALUATION_REQUEST.model_copy(update={"answer_text": MEASURED_ANSWER})
+        )
+        elapsed = time.perf_counter() - started
+    finally:
+        await adapter.aclose()
+    print(f"\n[llm] evaluate_answer (warm) {elapsed:.2f}s (limit {limit}s)")
     assert isinstance(result, AnswerEvaluation)
     assert 0 <= result.score <= 100
     assert result.feedback.strip()
     assert result.summary.strip()
-    assert elapsed < 8.0, f"채점 호출이 {elapsed:.1f}s 걸렸다 (기준 8s)"
+    assert elapsed < limit, f"채점 호출이 {elapsed:.2f}s 걸렸다 (기준 {limit}s, warm)"
