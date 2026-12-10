@@ -1,0 +1,61 @@
+"""RAG 계층 인터페이스. 구현은 app/rag/embedder.py, app/rag/repository.py."""
+
+from collections.abc import Sequence
+from dataclasses import dataclass
+from typing import Protocol
+
+from app.core.enums import Experience, Occupation
+
+EMBEDDING_DIMENSION = 768
+
+
+@dataclass(frozen=True, slots=True)
+class KnowledgeItem:
+    """interview_knowledge 한 행 (embedding 제외)."""
+
+    idx: int
+    occupation: str
+    experience: str
+    intent_category: str | None
+    question_text: str
+    ideal_answer: str
+    answer_summary: str | None
+
+
+class Embedder(Protocol):
+    async def embed(self, text: str) -> list[float]:
+        """정규화된 768차원 벡터를 반환한다. 이벤트 루프를 막지 않는다."""
+        ...
+
+
+class KnowledgeRepository(Protocol):
+    """interview_knowledge 읽기 전용 저장소. 모든 조회는 직군·경력으로 필터링한다."""
+
+    async def pick_random(
+        self,
+        occupation: Occupation,
+        experience: Experience,
+        exclude_question_texts: Sequence[str] = (),
+    ) -> KnowledgeItem | None:
+        """필터 안에서 무작위 1건. 제외 목록의 질문은 고르지 않는다. 없으면 None."""
+        ...
+
+    async def search_similar(
+        self,
+        embedding: Sequence[float],
+        occupation: Occupation,
+        experience: Experience,
+        exclude_question_texts: Sequence[str] = (),
+        limit: int = 10,
+    ) -> list[KnowledgeItem]:
+        """코사인 거리(<=>) 오름차순. 제외 목록의 질문은 빼고 최대 limit건."""
+        ...
+
+    async def find_by_question_text(
+        self,
+        question_text: str,
+        occupation: Occupation,
+        experience: Experience,
+    ) -> KnowledgeItem | None:
+        """질문 원문이 정확히 같은 행. 본질문은 원문 그대로 출제하므로 knowledgeId 역조회에 쓴다."""
+        ...

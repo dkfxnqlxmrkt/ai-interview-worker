@@ -20,7 +20,7 @@ AI Worker가 지켜야 하는 외부 계약(API·Kafka·DB)을 Confluence 설계
 
 - 내부망 전용(k3s ClusterIP, Ingress 없음), 인증 없음. 로컬 주소 `http://localhost:8000`
 - Core API 타임아웃: **연결 2초, 응답 15초**. Core API는 재시도하지 않는다. → Worker는 15초 안에 응답해야 하고, LLM 호출 타임아웃은 그보다 짧게 둔다.
-- Core API는 4xx·5xx·**계약과 다른 응답**을 모두 `503 AI_WORKER_UNAVAILABLE`로 처리한다. 응답 필드 이름·타입을 바꾸지 않는다.
+- Core API는 응답 시간 초과를 `504 AI_WORKER_TIMEOUT`으로, 연결 실패·4xx·5xx·**계약과 다른 응답**(예: 빈 `questionText`)을 `503 AI_WORKER_UNAVAILABLE`로 처리한다. 응답 필드 이름·타입을 바꾸지 않는다.
 - 요청 헤더 `X-Trace-Id`를 받아 `contextvars`에 바인딩하고 로그에 남긴다.
 
 ### `POST /ai/v1/questions/first`

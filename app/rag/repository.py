@@ -1,0 +1,128 @@
+"""interview_knowledge 읽기 전용 저장소 (psycopg3 async + raw SQL).
+
+- 모든 조회는 occupation·experience 필터를 건다.
+- embedding 컬럼은 조회하지 않는다(검색 정렬에만 쓴다).
+- 쓰기·DDL 없음.
+"""
+
+from collections.abc import Mapping, Sequence
+from typing import Any
+
+import numpy as np
+from psycopg.rows import dict_row
+from psycopg_pool import AsyncConnectionPool
+
+from app.core.enums import Experience, Occupation
+from app.rag.base import EMBEDDING_DIMENSION, KnowledgeItem
+
+_COLUMNS = (
+    "idx, occupation, experience, intent_category, question_text, ideal_answer, answer_summary"
+)
+_FILTER = "occupation = %(occupation)s AND experience = %(experience)s"
+_EXCLUDE = "NOT (question_text = ANY(%(exclude)s::text[]))"
+
+PICK_RANDOM_SQL = f"""
+SELECT {_COLUMNS}
+FROM interview_knowledge
+WHERE {_FILTER} AND {_EXCLUDE}
+ORDER BY random()
+LIMIT 1
+"""
+
+SEARCH_SIMILAR_SQL = f"""
+SELECT {_COLUMNS}
+FROM interview_knowledge
+WHERE {_FILTER} AND {_EXCLUDE}
+ORDER BY embedding <=> %(embedding)s
+LIMIT %(limit)s
+"""
+
+FIND_BY_QUESTION_TEXT_SQL = f"""
+SELECT {_COLUMNS}
+FROM interview_knowledge
+WHERE {_FILTER} AND question_text = %(question_text)s
+ORDER BY idx
+LIMIT 1
+"""
+
+
+def row_to_item(row: Mapping[str, Any]) -> KnowledgeItem:
+    return KnowledgeItem(
+        idx=int(row["idx"]),
+        occupation=row["occupation"],
+        experience=row["experience"],
+        intent_category=row["intent_category"],
+        question_text=row["question_text"],
+        ideal_answer=row["ideal_answer"],
+        answer_summary=row["answer_summary"],
+    )
+
+
+def filter_params(
+    occupation: Occupation,
+    experience: Experience,
+    exclude_question_texts: Sequence[str] = (),
+) -> dict[str, Any]:
+    return {
+        "occupation": occupation.value,
+        "experience": experience.value,
+        "exclude": list(exclude_question_texts),
+    }
+
+
+def to_query_vector(embedding: Sequence[float]) -> np.ndarray:
+    vector = np.asarray(embedding, dtype=np.float32)
+    if vector.shape != (EMBEDDING_DIMENSION,):
+        raise ValueError(f"embedding shape {vector.shape} != ({EMBEDDING_DIMENSION},)")
+    return vector
+
+
+class PgKnowledgeRepository:
+    """`KnowledgeRepository` 구현. 풀의 커넥션은 pgvector가 등록돼 있어야 한다(app.db.pool)."""
+
+    def __init__(self, pool: AsyncConnectionPool) -> None:
+        self._pool = pool
+
+    async def _fetch_all(self, sql: str, params: Mapping[str, Any]) -> list[KnowledgeItem]:
+        async with self._pool.connection() as conn, conn.cursor(row_factory=dict_row) as cur:
+            await cur.execute(sql, params)
+            rows = await cur.fetchall()
+        return [row_to_item(row) for row in rows]
+
+    async def _fetch_one(self, sql: str, params: Mapping[str, Any]) -> KnowledgeItem | None:
+        items = await self._fetch_all(sql, params)
+        return items[0] if items else None
+
+    async def pick_random(
+        self,
+        occupation: Occupation,
+        experience: Experience,
+        exclude_question_texts: Sequence[str] = (),
+    ) -> KnowledgeItem | None:
+        params = filter_params(occupation, experience, exclude_question_texts)
+        return await self._fetch_one(PICK_RANDOM_SQL, params)
+
+    async def search_similar(
+        self,
+        embedding: Sequence[float],
+        occupation: Occupation,
+        experience: Experience,
+        exclude_question_texts: Sequence[str] = (),
+        limit: int = 10,
+    ) -> list[KnowledgeItem]:
+        if limit <= 0:
+            return []
+        params = filter_params(occupation, experience, exclude_question_texts)
+        params["embedding"] = to_query_vector(embedding)
+        params["limit"] = limit
+        return await self._fetch_all(SEARCH_SIMILAR_SQL, params)
+
+    async def find_by_question_text(
+        self,
+        question_text: str,
+        occupation: Occupation,
+        experience: Experience,
+    ) -> KnowledgeItem | None:
+        params = filter_params(occupation, experience)
+        params["question_text"] = question_text
+        return await self._fetch_one(FIND_BY_QUESTION_TEXT_SQL, params)
