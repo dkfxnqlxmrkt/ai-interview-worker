@@ -6,7 +6,12 @@
 3. COMPLETED·SKIPPED 문항은 채점하지 않는다(멱등성만 기록)
 4. claim(PENDING·ANALYZING·FAILED → ANALYZING). 실패하면 SKIPPED
 5. LLM 채점 — 트랜잭션 밖. LLMError는 그대로 던진다(Consumer가 재시도·DLQ 판단)
+   채점 결과에는 답변 의도·감정 태그(답변 문장 번호 + 분류)가 함께 온다(LLM 호출은 1회).
+   번호를 원문 문장으로 바꿔 저장한다(`to_analysis_values`). 태그가 모두 걸러져도 채점은 성공이다.
 6. 한 트랜잭션: processed_events INSERT(0행이면 롤백·DUPLICATE) → 분석 결과 저장 → 커밋
+
+저장 컬럼: interview_qa_logs `score`, `ai_feedback`, `answer_summary`, `answer_intents`,
+`answer_emotions`, `analysis_status`. 태그 text는 답변 조각이라 로그에는 개수만 남긴다.
 
 재시도 소진·처리 예산 초과로 DLQ에 적재되면 Consumer가 `on_dead_letter`를 호출해 문항을
 FAILED로 둔다(이벤트의 sessionId 세션 문항일 때만). 리포트 워커가 FAILED 문항을 직접 채점하므로
@@ -19,8 +24,14 @@ from uuid import UUID
 
 from app.consumers.events import AnswerSubmittedPayload, InvalidEventError
 from app.db.interview_repository import AnalysisValues, PgInterviewRepository
-from app.llm.base import AnswerEvaluation, LLMAdapter
-from app.scoring.policy import build_evaluation_request, should_score_answer, to_score_decimal
+from app.llm.base import AnswerEvaluation, AnswerEvaluationRequest, LLMAdapter
+from app.scoring.policy import (
+    build_evaluation_request,
+    map_emotion_tags,
+    map_intent_tags,
+    should_score_answer,
+    to_score_decimal,
+)
 from app.scoring.results import AnswerScoringResult, Outcome
 
 logger = logging.getLogger(__name__)
@@ -28,12 +39,28 @@ logger = logging.getLogger(__name__)
 DEFAULT_ANSWER_CONSUMER_GROUP = "ai-answer-analyzer"
 
 
-def to_analysis_values(evaluation: AnswerEvaluation) -> AnalysisValues:
+def to_analysis_values(
+    evaluation: AnswerEvaluation, request: AnswerEvaluationRequest
+) -> AnalysisValues:
+    """채점 결과 → 저장 값. 태그 번호는 LLM에 넘긴 request.answer_sentences로 매핑한다.
+
+    answer.submitted 경로와 리포트 워커 직접 채점 경로가 같이 쓴다.
+    """
     return AnalysisValues(
         score=to_score_decimal(evaluation.score),
         ai_feedback=evaluation.feedback,
         answer_summary=evaluation.summary,
+        answer_intents=map_intent_tags(evaluation.intents, request.answer_sentences),
+        answer_emotions=map_emotion_tags(evaluation.emotions, request.answer_sentences),
     )
+
+
+def tag_counts(values: AnalysisValues) -> dict[str, int]:
+    """로그용 태그 개수 (text는 남기지 않는다)."""
+    return {
+        "intentCount": len(values.answer_intents),
+        "emotionCount": len(values.answer_emotions),
+    }
 
 
 class AnswerScoringService:
@@ -78,7 +105,7 @@ class AnswerScoringService:
             extra={**log_extra, "answerLength": len(request.answer_text)},
         )
         evaluation = await self._llm.evaluate_answer(request)  # LLMError는 Consumer로
-        values = to_analysis_values(evaluation)
+        values = to_analysis_values(evaluation, request)
 
         async with self._repo.transaction() as conn:
             if not await self._repo.mark_processed(conn, event_id, self._group):
@@ -93,7 +120,10 @@ class AnswerScoringService:
             logger.info("answer analysis not saved: status changed", extra=log_extra)
             return AnswerScoringResult(Outcome.SKIPPED, qa_log_id)
 
-        logger.info("answer analysis saved", extra={**log_extra, "score": float(values.score)})
+        logger.info(
+            "answer analysis saved",
+            extra={**log_extra, "score": float(values.score), **tag_counts(values)},
+        )
         return AnswerScoringResult(Outcome.PROCESSED, qa_log_id, values.score)
 
     async def _skip(

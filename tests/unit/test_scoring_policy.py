@@ -6,6 +6,7 @@ import pytest
 
 from app.consumers.events import InvalidEventError
 from app.db.interview_repository import QaLogForScoring, QaLogRow
+from app.llm.base import EmotionCategory, IntentCategory, IntentTag
 from app.questions.policy import ANSWER_MAX_CHARS
 from app.scoring.policy import (
     DeadLetterAction,
@@ -14,12 +15,16 @@ from app.scoring.policy import (
     build_evaluation_request,
     build_report_request,
     compute_total_score,
+    count_emotions,
+    count_intents,
     dead_letter_action,
     direct_scoring_targets,
+    map_intent_tags,
     needs_republish,
     score_as_float,
     scored_items,
     should_score_answer,
+    split_answer_sentences,
     to_score_decimal,
     unscored_active_items,
     validate_report_session,
@@ -307,3 +312,48 @@ def test_already_reported(status, has_report, expected):
 )
 def test_dead_letter_action(status, failed_now, has_report, expected):
     assert dead_letter_action(status, failed_now=failed_now, has_report=has_report) is expected
+
+
+# --- 답변 태그 (AIS-46) ---
+
+
+def test_split_and_map_intent_tags_by_sentence_number():
+    sentences = split_answer_sentences(
+        "저는  팀 프로젝트에서\n갈등을 조율했습니다. 결과가 좋았습니다."
+    )
+    assert sentences == ["저는 팀 프로젝트에서", "갈등을 조율했습니다.", "결과가 좋았습니다."]
+    tags = [
+        IntentTag(sentence=2, category=IntentCategory.PERSONALITY),
+        IntentTag(sentence=2, category=IntentCategory.PERSONALITY),  # 중복
+        IntentTag(sentence=4, category=IntentCategory.TECHNOLOGY),  # 범위 밖
+    ]
+    assert map_intent_tags(tags, sentences) == [
+        {"text": "갈등을 조율했습니다.", "expression": "", "category": "personality"}
+    ]
+    assert map_intent_tags(tags, split_answer_sentences("   ")) == []
+
+
+def test_count_tags_treats_null_and_invalid_as_empty():
+    rows = [
+        QaLogRow(
+            idx=1,
+            session_idx=1,
+            step=1,
+            question_type="MAIN",
+            question_text="q",
+            answer_text="a",
+            score=Decimal(50),
+            ai_feedback="f",
+            analysis_status="COMPLETED",
+            answer_intents=[{"category": "technology"}, {"category": "nope"}, "x"],
+            answer_emotions=None,
+        ),
+        qa(2, "COMPLETED", score="60"),
+    ]
+    assert count_intents(rows)[IntentCategory.TECHNOLOGY] == 1
+    assert sum(count_intents(rows).values()) == 1
+    assert set(count_emotions(rows).values()) == {0}
+    request = build_report_request("ICT", "NEW", rows)
+    assert request.intent_counts[IntentCategory.TECHNOLOGY] == 1
+    assert request.emotion_counts == {}
+    assert EmotionCategory.NEUTRAL not in request.emotion_counts

@@ -151,4 +151,6 @@ def test_evaluation_parse_returns_structured_fields():
         "score": 82,
         "feedback": "근거가 구체적입니다.",
         "summary": "인덱스 설계 경험",
+        "intents": [],  # 태그 필드 누락은 실패가 아니라 빈 목록 (AIS-46)
+        "emotions": [],
     }

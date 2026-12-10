@@ -1,7 +1,8 @@
 """Kafka Consumer(채점·종합 리포트)용 저장소 (psycopg3 async + raw SQL).
 
 쓰기는 contracts.md 3장 "Worker가 쓰는 것" 범위만 한다.
-- `interview_qa_logs`: `score`, `ai_feedback`, `answer_summary`, `analysis_status`
+- `interview_qa_logs`: `score`, `ai_feedback`, `answer_summary`, `answer_intents`,
+  `answer_emotions`, `analysis_status` (`question_intents`·`question_emotions`는 쓰지 않는다)
 - `interview_reports`: 행 생성
 - `interview_sessions`: `status`(→ COMPLETED / FAILED), `completed_at`
 - `processed_events`: (event_id, 자기 consumer_group)
@@ -15,7 +16,7 @@ DDL은 실행하지 않는다.
 
 from collections.abc import AsyncIterator, Mapping
 from contextlib import asynccontextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from decimal import Decimal
 from typing import Any
 from uuid import UUID
@@ -50,6 +51,9 @@ class QaLogRow:
     score: Decimal | None
     ai_feedback: str | None
     analysis_status: str
+    # 저장된 답변 태그 JSONB 원본(배열). NULL이면 None — 집계에서는 빈 목록으로 본다
+    answer_intents: Any = None
+    answer_emotions: Any = None
 
 
 @dataclass(frozen=True)
@@ -66,6 +70,8 @@ class QaLogForScoring:
     occupation: str
     experience: str
     ideal_answer: str | None
+    # 근거 지식의 intent_category (지식 행이 없거나 NULL이면 None)
+    intent_category: str | None = None
 
 
 @dataclass(frozen=True)
@@ -90,6 +96,9 @@ class AnalysisValues:
     score: Decimal
     ai_feedback: str
     answer_summary: str
+    # [{"text", "expression": "", "category"}] 형식. 태그가 없으면 빈 목록
+    answer_intents: list[dict[str, str]] = field(default_factory=list)
+    answer_emotions: list[dict[str, str]] = field(default_factory=list)
 
 
 @dataclass(frozen=True)
@@ -124,7 +133,7 @@ WHERE idx = %(session_idx)s
 # knowledge_idx는 FK가 없는 논리 참조라 지식 행이 없을 수 있다 → LEFT JOIN
 GET_QA_LOG_FOR_SCORING_SQL = """
 SELECT q.idx, q.session_idx, q.step, q.question_type, q.question_text, q.answer_text,
-       q.analysis_status, s.occupation, s.experience, k.ideal_answer
+       q.analysis_status, s.occupation, s.experience, k.ideal_answer, k.intent_category
 FROM interview_qa_logs q
 JOIN interview_sessions s ON s.idx = q.session_idx
 LEFT JOIN interview_knowledge k ON k.idx = q.knowledge_idx
@@ -133,7 +142,7 @@ WHERE q.idx = %(qa_log_idx)s
 
 LIST_SESSION_QA_LOGS_SQL = """
 SELECT idx, session_idx, step, question_type, question_text, answer_text, score, ai_feedback,
-       analysis_status
+       analysis_status, answer_intents, answer_emotions
 FROM interview_qa_logs
 WHERE session_idx = %(session_idx)s
 ORDER BY step
@@ -150,6 +159,7 @@ WHERE idx = %(qa_log_idx)s AND analysis_status IN ('PENDING', 'ANALYZING', 'FAIL
 SAVE_ANALYSIS_SQL = """
 UPDATE interview_qa_logs
 SET score = %(score)s, ai_feedback = %(ai_feedback)s, answer_summary = %(answer_summary)s,
+    answer_intents = %(answer_intents)s, answer_emotions = %(answer_emotions)s,
     analysis_status = 'COMPLETED'
 WHERE idx = %(qa_log_idx)s AND analysis_status = 'ANALYZING'
 """
@@ -210,6 +220,8 @@ def _qa_log(row: Mapping[str, Any]) -> QaLogRow:
         score=row["score"],
         ai_feedback=row["ai_feedback"],
         analysis_status=row["analysis_status"],
+        answer_intents=row.get("answer_intents"),
+        answer_emotions=row.get("answer_emotions"),
     )
 
 
@@ -225,6 +237,7 @@ def _qa_log_for_scoring(row: Mapping[str, Any]) -> QaLogForScoring:
         occupation=row["occupation"],
         experience=row["experience"],
         ideal_answer=row["ideal_answer"],
+        intent_category=row.get("intent_category"),
     )
 
 
@@ -326,6 +339,8 @@ class PgInterviewRepository:
                     "score": values.score,
                     "ai_feedback": values.ai_feedback,
                     "answer_summary": values.answer_summary,
+                    "answer_intents": Jsonb(list(values.answer_intents)),
+                    "answer_emotions": Jsonb(list(values.answer_emotions)),
                 },
             )
             return cur.rowcount == 1
