@@ -1,0 +1,220 @@
+"""엔드투엔드: 실제 lifespan(DB 풀 → 실제 임베딩 모델 → PgKnowledgeRepository → LLM Adapter)으로
+띄운 앱에 `/ai/v1/questions/first`·`/next`를 보낸다. (AIS-21 DoD 1·2)
+
+- DB는 Testcontainers pgvector(backend Flyway 스키마), LLM은 `LLM_PROVIDER=fake`.
+- 설정은 환경변수로 주입하고 `get_settings.cache_clear()`로 다시 읽게 한다.
+- `asgi-lifespan`이 없으므로 `app.router.lifespan_context(app)`로 lifespan을 직접 실행한다.
+"""
+
+from collections.abc import AsyncIterator
+from dataclasses import dataclass
+
+import pytest
+import pytest_asyncio
+from httpx import ASGITransport, AsyncClient
+
+import app.main as app_main
+from app.core.config import get_settings
+from app.llm.base import LLMTimeoutError, LLMUnavailableError
+from app.llm.fake import FakeLLMAdapter
+from tests.integration.conftest import (
+    COMBO_E2E,
+    COMBO_EMPTY,
+    SeedRow,
+    delete_knowledge,
+    insert_knowledge,
+)
+
+pytestmark = [pytest.mark.integration, pytest.mark.embedding]
+
+OCC, EXP = COMBO_E2E
+RESPONSE_KEYS = {"questionType", "questionText", "knowledgeId"}
+
+QUESTIONS = [
+    "연구 과제를 수행하면서 실험 설계를 어떻게 하셨나요?",
+    "실험 결과가 가설과 다르게 나왔을 때 어떻게 대응하셨나요?",
+    "연구 성과를 사업부에 전달할 때 어떤 방식을 쓰셨나요?",
+    "새로운 기술 동향을 어떻게 학습하고 연구에 적용하시나요?",
+    "공동 연구에서 역할 분담은 어떻게 하셨나요?",
+    "특허나 논문을 작성한 경험을 말씀해 주세요.",
+]
+
+
+@dataclass
+class E2E:
+    client: AsyncClient
+    llm: FakeLLMAdapter
+    knowledge: dict[str, int]  # question_text → idx
+
+
+@pytest_asyncio.fixture(scope="module", loop_scope="session")
+async def e2e(postgres, embedder) -> AsyncIterator[E2E]:
+    delete_knowledge(postgres.conninfo, [COMBO_E2E])
+    vectors = [await embedder.embed(text) for text in QUESTIONS]
+    ids = insert_knowledge(
+        postgres.conninfo,
+        [
+            SeedRow(OCC, EXP, text, f"모범 답안 {i}", vector)
+            for i, (text, vector) in enumerate(zip(QUESTIONS, vectors, strict=True))
+        ],
+    )
+
+    created: list[FakeLLMAdapter] = []
+    real_factory = app_main.create_llm_adapter
+
+    def spy_factory(settings):
+        adapter = real_factory(settings)
+        created.append(adapter)
+        return adapter
+
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setenv("DB_HOST", postgres.host)
+        mp.setenv("DB_PORT", str(postgres.port))
+        mp.setenv("DB_NAME", postgres.dbname)
+        mp.setenv("DB_USER", postgres.user)
+        mp.setenv("DB_PASSWORD", postgres.password)
+        mp.setenv("LLM_PROVIDER", "fake")
+        # 실제 팩토리를 그대로 부르고 만든 어댑터만 붙잡는다 (fail_next 주입용)
+        mp.setattr(app_main, "create_llm_adapter", spy_factory)
+        get_settings.cache_clear()
+        try:
+            application = app_main.create_app()
+            async with (
+                application.router.lifespan_context(application),
+                AsyncClient(
+                    transport=ASGITransport(app=application), base_url="http://test"
+                ) as client,
+            ):
+                assert len(created) == 1
+                assert isinstance(created[0], FakeLLMAdapter)
+                yield E2E(client, created[0], dict(zip(QUESTIONS, ids, strict=True)))
+        finally:
+            get_settings.cache_clear()
+            delete_knowledge(postgres.conninfo, [COMBO_E2E])
+
+
+def _first_body(occupation=OCC, experience=EXP) -> dict:
+    return {"occupation": occupation.value, "experience": experience.value}
+
+
+def _next_body(history: list[dict], next_step: int, max_questions: int = 5) -> dict:
+    return {
+        "sessionId": 900001,
+        "occupation": OCC.value,
+        "experience": EXP.value,
+        "nextStep": next_step,
+        "maxQuestions": max_questions,
+        "qaHistory": history,
+    }
+
+
+def _turn(step: int, qtype: str, question: str, answer: str) -> dict:
+    return {"step": step, "questionType": qtype, "questionText": question, "answerText": answer}
+
+
+async def test_first_returns_seeded_main_question(e2e: E2E) -> None:
+    response = await e2e.client.post("/ai/v1/questions/first", json=_first_body())
+    assert response.status_code == 200
+    data = response.json()
+    assert set(data) == RESPONSE_KEYS
+    assert data["questionType"] == "MAIN"
+    assert data["questionText"] in e2e.knowledge
+    assert data["knowledgeId"] == e2e.knowledge[data["questionText"]]
+
+
+async def test_first_returns_503_when_combo_has_no_knowledge(e2e: E2E) -> None:
+    response = await e2e.client.post("/ai/v1/questions/first", json=_first_body(*COMBO_EMPTY))
+    assert response.status_code == 503
+    assert response.json()["code"] == "KNOWLEDGE_NOT_FOUND"
+
+
+async def test_next_after_main_returns_follow_up_with_main_knowledge_id(e2e: E2E) -> None:
+    """DoD 1: 실제 pgvector 근거 + LLM 어댑터로 구조화된 꼬리질문 JSON."""
+    main_question = QUESTIONS[1]
+    body = _next_body(
+        [_turn(1, "MAIN", main_question, "가설을 다시 세우고 대조군을 늘려 재실험했습니다.")],
+        next_step=2,
+    )
+    response = await e2e.client.post("/ai/v1/questions/next", json=body)
+    assert response.status_code == 200
+    data = response.json()
+    assert set(data) == RESPONSE_KEYS
+    assert data["questionType"] == "FOLLOW_UP"
+    assert data["knowledgeId"] == e2e.knowledge[main_question]
+    assert isinstance(data["questionText"], str) and data["questionText"]
+    assert data["questionText"] not in e2e.knowledge
+    # 어댑터에는 근거 지식의 모범 답안이 실제 DB에서 조회돼 넘어갔다
+    assert e2e.llm.follow_up_requests[-1].ideal_answer == "모범 답안 1"
+
+
+async def test_next_follow_up_for_question_not_in_knowledge_has_null_id(e2e: E2E) -> None:
+    body = _next_body(
+        [_turn(1, "MAIN", "지식 베이스에 없는 본질문입니다.", "답변했습니다.")], next_step=2
+    )
+    response = await e2e.client.post("/ai/v1/questions/next", json=body)
+    assert response.status_code == 200
+    data = response.json()
+    assert data["questionType"] == "FOLLOW_UP"
+    assert "knowledgeId" in data and data["knowledgeId"] is None
+
+
+async def test_next_after_follow_up_returns_unused_main(e2e: E2E) -> None:
+    """DoD 2: 마지막이 FOLLOW_UP이면 MAIN. 이미 낸 질문은 다시 내지 않는다."""
+    history = [
+        _turn(1, "MAIN", QUESTIONS[0], "대조군과 실험군을 나눠 변수를 통제했습니다."),
+        _turn(2, "FOLLOW_UP", "변수 통제에서 가장 어려웠던 점은?", "측정 오차였습니다."),
+        _turn(3, "MAIN", QUESTIONS[2], "보고서와 데모로 설명했습니다."),
+        _turn(4, "FOLLOW_UP", "데모에서 받은 반응은 어땠나요?", "긍정적이었습니다."),
+    ]
+    used = {QUESTIONS[0], QUESTIONS[2]}
+    for _ in range(5):  # 후보 중 무작위 선택이라 여러 번 확인한다
+        response = await e2e.client.post(
+            "/ai/v1/questions/next", json=_next_body(history, next_step=5)
+        )
+        assert response.status_code == 200
+        data = response.json()
+        assert set(data) == RESPONSE_KEYS
+        assert data["questionType"] == "MAIN"
+        assert data["questionText"] not in used
+        assert data["knowledgeId"] == e2e.knowledge[data["questionText"]]
+
+
+async def test_next_with_empty_answer_returns_unused_main(e2e: E2E) -> None:
+    body = _next_body([_turn(1, "MAIN", QUESTIONS[3], "")], next_step=2)
+    response = await e2e.client.post("/ai/v1/questions/next", json=body)
+    assert response.status_code == 200
+    data = response.json()
+    assert data["questionType"] == "MAIN"
+    assert data["questionText"] != QUESTIONS[3]
+    assert data["knowledgeId"] == e2e.knowledge[data["questionText"]]
+
+
+@pytest.mark.parametrize("error", [LLMTimeoutError("t"), LLMUnavailableError("u")])
+async def test_next_llm_failure_falls_back_to_main_200(e2e: E2E, error: Exception) -> None:
+    e2e.llm.fail_next(error)
+    body = _next_body([_turn(1, "MAIN", QUESTIONS[4], "역할을 문서로 나눴습니다.")], next_step=2)
+    response = await e2e.client.post("/ai/v1/questions/next", json=body)
+    assert response.status_code == 200
+    data = response.json()
+    assert set(data) == RESPONSE_KEYS
+    assert data["questionType"] == "MAIN"
+    assert data["questionText"] != QUESTIONS[4]
+    assert data["knowledgeId"] == e2e.knowledge[data["questionText"]]
+
+
+async def test_trace_id_header_is_echoed(e2e: E2E) -> None:
+    trace_id = "e2e-trace-7f3a9c"
+    response = await e2e.client.post(
+        "/ai/v1/questions/first", json=_first_body(), headers={"X-Trace-Id": trace_id}
+    )
+    assert response.status_code == 200
+    assert response.headers["X-Trace-Id"] == trace_id
+
+    error = await e2e.client.post(
+        "/ai/v1/questions/first",
+        json=_first_body(*COMBO_EMPTY),
+        headers={"X-Trace-Id": trace_id},
+    )
+    assert error.status_code == 503
+    assert error.headers["X-Trace-Id"] == trace_id
+    assert error.json()["traceId"] == trace_id
