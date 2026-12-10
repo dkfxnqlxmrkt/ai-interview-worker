@@ -1,4 +1,9 @@
-"""설정(`llm_provider`)에 따라 LLM Adapter 구현을 고른다."""
+"""설정(`llm_provider`)에 따라 LLM Adapter 구현을 고르고, 우선순위 게이트로 감싼다.
+
+- `create_llm_adapter`는 구현체(OllamaAdapter/FakeLLMAdapter)를 그대로 반환한다.
+- `wrap_with_priority`가 `PriorityLLMAdapter`로 감싼다. lifespan은 감싼 인스턴스 하나를
+  질문 서비스와 Kafka 런타임에 함께 넘겨야 게이트가 동작한다.
+"""
 
 import logging
 
@@ -6,6 +11,7 @@ from app.core.config import Settings
 from app.llm.base import LLMAdapter
 from app.llm.fake import FakeLLMAdapter
 from app.llm.ollama import OllamaAdapter
+from app.llm.priority import PriorityLLMAdapter
 
 logger = logging.getLogger(__name__)
 
@@ -18,12 +24,29 @@ def create_llm_adapter(settings: Settings) -> LLMAdapter:
                 model=settings.llm_model,
                 follow_up_timeout_seconds=settings.llm_timeout_seconds,
                 evaluation_timeout_seconds=settings.llm_evaluation_timeout_seconds,
+                report_timeout_seconds=settings.llm_report_timeout_seconds,
                 keep_alive=settings.llm_keep_alive,
             )
         case "fake":
             return FakeLLMAdapter()
         case other:
             raise ValueError(f"지원하지 않는 llm_provider: {other}")
+
+
+def wrap_with_priority(adapter: LLMAdapter, settings: Settings) -> PriorityLLMAdapter:
+    """꼬리질문 우선 게이트로 감싼다. (app/llm/priority.py)
+
+    `llm_provider=fake`면 Ollama 경합이 없으므로 delay·quiet를 0으로 둔다.
+    (로컬 실행·lifespan 테스트에서 채점·리포트가 불필요하게 늦어지지 않게)
+    동시 건수 제한은 그대로 적용한다.
+    """
+    is_fake = settings.llm_provider == "fake"
+    return PriorityLLMAdapter(
+        adapter,
+        background_concurrency=settings.llm_background_concurrency,
+        background_delay_seconds=0.0 if is_fake else settings.llm_background_delay_seconds,
+        background_quiet_seconds=0.0 if is_fake else settings.llm_background_quiet_seconds,
+    )
 
 
 async def warm_up_llm_adapter(adapter: LLMAdapter) -> None:

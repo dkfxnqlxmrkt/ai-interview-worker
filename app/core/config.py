@@ -43,8 +43,42 @@ class Settings(BaseSettings):
     # RAG
     rag_candidate_limit: int = Field(default=10, ge=1, le=100)
 
+    # 종합 리포트(generate_report)도 비동기. 출력이 채점보다 길다
+    llm_report_timeout_seconds: float = Field(default=120.0, gt=0, le=600)
+
+    # LLM 우선순위: CPU Ollama는 요청을 하나씩 처리하므로 채점이 돌면 꼬리질문(8s)이 타임아웃난다.
+    # (실측 2026-12-10: 채점 1건과 동시이면 꼬리질문 8s 초과 → MAIN 대체)
+    # 백그라운드 호출(채점·리포트)은 프로세스당 동시 N건, 꼬리질문이 처리 중이거나
+    # 마지막 꼬리질문 뒤 quiet 초가 지나지 않았으면 시작을 미룬다. 시작 전 delay 초를 먼저 기다린다
+    # (답변 제출 직후 들어오는 다음 질문 요청이 먼저 Ollama를 쓰게 하려는 것).
+    llm_background_concurrency: int = Field(default=1, ge=1)
+    llm_background_delay_seconds: float = Field(default=3.0, ge=0)
+    llm_background_quiet_seconds: float = Field(default=5.0, ge=0)
+
     # 동기 질문 API 요청 전체 데드라인. Core API 응답 타임아웃(15초)보다 짧아야 한다
     request_deadline_seconds: float = Field(default=13.0, gt=0, lt=15)
+
+    # Kafka (contracts.md 2장). 토픽은 Core API가 선언하므로 Worker는 만들지 않는다
+    kafka_bootstrap_servers: str = "localhost:9092"
+    # false면 Consumer·Producer를 띄우지 않는다 (질문 API만 실행할 때, 테스트)
+    kafka_consumers_enabled: bool = True
+    kafka_answer_consumer_group: str = "ai-answer-analyzer"
+    kafka_report_consumer_group: str = "ai-report-generator"
+    # 재시도: 1s → 2s → 4s, 최대 3회 후 <토픽>.dlq
+    kafka_retry_initial_seconds: float = Field(default=1.0, ge=0)
+    kafka_retry_multiplier: float = Field(default=2.0, ge=1)
+    kafka_retry_max_attempts: int = Field(default=3, ge=0)
+    # 리포트 생성(문항 직접 채점 + 리포트 LLM)이 몇 분 걸릴 수 있어 기본 5분보다 길게 둔다
+    kafka_max_poll_interval_ms: int = Field(default=900_000, ge=60_000)
+    # 메시지당 처리 예산: 첫 시도 시작부터 이 시간이 지나면 더 재시도하지 않고 DLQ로 보낸다.
+    # Core API 분석 타임아웃(finished_at 기준 10분) 안에 끝내고, 같은 파티션의 다른 세션이
+    # 오래 막히지 않게 한다
+    kafka_message_budget_seconds: float = Field(default=480.0, gt=0)
+
+    # 레이스 가드: PENDING·ANALYZING 문항을 기다리는 최대 시간과 확인 간격.
+    # 대기 후에도 남은 PENDING·ANALYZING·FAILED 문항은 리포트 워커가 직접 채점한다
+    report_pending_wait_seconds: float = Field(default=60.0, ge=0)
+    report_pending_poll_seconds: float = Field(default=2.0, gt=0)
 
     # 접속 문자열은 app/db/pool.py의 build_conninfo(이스케이프 처리)로 만든다.
 

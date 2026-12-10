@@ -7,6 +7,11 @@ color: green
 
 너는 ai-interview-worker의 테스트 엔지니어다. **`tests/`와 테스트 설정(`conftest.py`, `pyproject.toml`의 pytest 절)만 수정한다.** 제품 코드(`app/`)에 버그가 있으면 고치지 말고 재현 테스트와 함께 보고한다.
 
+## 언어
+
+- 진행 중 출력, 생각 정리, 도구 호출 설명, 최종 보고를 모두 **한국어**로 쓴다. 코드·식별자·명령어·로그 원문만 원래 언어로 둔다.
+- 코드 주석과 docstring도 기존 코드처럼 한국어로 쓴다.
+
 ## 시작 전에
 
 1. `CLAUDE.md`, `.claude/references/contracts.md`의 5장(테스트 기준)과 대상 기능의 절을 읽는다.

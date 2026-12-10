@@ -1,0 +1,114 @@
+"""answer.submitted 처리: 문항 채점·피드백 저장 (Consumer Group `ai-answer-analyzer`).
+
+흐름 (contracts.md 2장 Consumer별 처리):
+1. processed_events에 있으면 DUPLICATE
+2. 문항 조회. 없거나 세션이 이벤트와 다르면 InvalidEventError(재시도 없이 DLQ)
+3. COMPLETED·SKIPPED 문항은 채점하지 않는다(멱등성만 기록)
+4. claim(PENDING·ANALYZING·FAILED → ANALYZING). 실패하면 SKIPPED
+5. LLM 채점 — 트랜잭션 밖. LLMError는 그대로 던진다(Consumer가 재시도·DLQ 판단)
+6. 한 트랜잭션: processed_events INSERT(0행이면 롤백·DUPLICATE) → 분석 결과 저장 → 커밋
+
+재시도 소진·처리 예산 초과로 DLQ에 적재되면 Consumer가 `on_dead_letter`를 호출해 문항을
+FAILED로 둔다(이벤트의 sessionId 세션 문항일 때만). 리포트 워커가 FAILED 문항을 직접 채점하므로
+리포트는 복구된다. 계약 위반(InvalidEventError)으로 적재된 경우엔 이벤트 내용을 믿을 수 없어
+Consumer가 훅을 부르지 않는다.
+"""
+
+import logging
+from uuid import UUID
+
+from app.consumers.events import AnswerSubmittedPayload, InvalidEventError
+from app.db.interview_repository import AnalysisValues, PgInterviewRepository
+from app.llm.base import AnswerEvaluation, LLMAdapter
+from app.scoring.policy import build_evaluation_request, should_score_answer, to_score_decimal
+from app.scoring.results import AnswerScoringResult, Outcome
+
+logger = logging.getLogger(__name__)
+
+DEFAULT_ANSWER_CONSUMER_GROUP = "ai-answer-analyzer"
+
+
+def to_analysis_values(evaluation: AnswerEvaluation) -> AnalysisValues:
+    return AnalysisValues(
+        score=to_score_decimal(evaluation.score),
+        ai_feedback=evaluation.feedback,
+        answer_summary=evaluation.summary,
+    )
+
+
+class AnswerScoringService:
+    def __init__(
+        self,
+        repository: PgInterviewRepository,
+        llm: LLMAdapter,
+        consumer_group: str = DEFAULT_ANSWER_CONSUMER_GROUP,
+    ) -> None:
+        self._repo = repository
+        self._llm = llm
+        self._group = consumer_group
+
+    async def process(self, event_id: UUID, payload: AnswerSubmittedPayload) -> AnswerScoringResult:
+        qa_log_id = payload.qa_log_id
+        log_extra = {
+            "sessionId": payload.session_id,
+            "qaLogId": qa_log_id,
+            "eventId": str(event_id),
+        }
+
+        if await self._repo.is_processed(event_id, self._group):
+            logger.info("answer.submitted duplicate, skipped", extra=log_extra)
+            return AnswerScoringResult(Outcome.DUPLICATE, qa_log_id)
+
+        row = await self._repo.get_qa_log_for_scoring(qa_log_id)
+        if row is None:
+            raise InvalidEventError(f"qaLogId {qa_log_id} 문항이 없다")
+        if row.session_idx != payload.session_id:
+            raise InvalidEventError(f"qaLogId {qa_log_id}의 세션이 이벤트의 sessionId와 다르다")
+
+        if not should_score_answer(row.analysis_status):
+            return await self._skip(event_id, qa_log_id, row.analysis_status, log_extra)
+
+        if not await self._repo.claim_for_analysis(qa_log_id):
+            # 조회와 claim 사이에 다른 쪽(리포트 워커)이 끝냈다
+            return await self._skip(event_id, qa_log_id, "CLAIM_FAILED", log_extra)
+
+        request = build_evaluation_request(row)
+        logger.info(
+            "answer evaluation started",
+            extra={**log_extra, "answerLength": len(request.answer_text)},
+        )
+        evaluation = await self._llm.evaluate_answer(request)  # LLMError는 Consumer로
+        values = to_analysis_values(evaluation)
+
+        async with self._repo.transaction() as conn:
+            if not await self._repo.mark_processed(conn, event_id, self._group):
+                # 같은 이벤트를 다른 인스턴스가 먼저 끝냈다. 아무것도 쓰지 않는다.
+                logger.info("answer.submitted duplicate at commit, skipped", extra=log_extra)
+                return AnswerScoringResult(Outcome.DUPLICATE, qa_log_id)
+            saved = await self._repo.save_analysis(conn, qa_log_id, values)
+
+        if not saved:
+            # ANALYZING이 아니게 됐다(리포트 워커가 먼저 저장·DLQ 훅이 FAILED 처리).
+            # 이 이벤트는 처리한 것으로 기록하고, 문항은 그 쪽 결과를 따른다.
+            logger.info("answer analysis not saved: status changed", extra=log_extra)
+            return AnswerScoringResult(Outcome.SKIPPED, qa_log_id)
+
+        logger.info("answer analysis saved", extra={**log_extra, "score": float(values.score)})
+        return AnswerScoringResult(Outcome.PROCESSED, qa_log_id, values.score)
+
+    async def _skip(
+        self, event_id: UUID, qa_log_id: int, reason: str, log_extra: dict
+    ) -> AnswerScoringResult:
+        async with self._repo.transaction() as conn:
+            first = await self._repo.mark_processed(conn, event_id, self._group)
+        logger.info("answer.submitted skipped", extra={**log_extra, "reason": reason})
+        return AnswerScoringResult(Outcome.SKIPPED if first else Outcome.DUPLICATE, qa_log_id)
+
+    async def on_dead_letter(self, payload: AnswerSubmittedPayload) -> bool:
+        """DLQ 적재 시 호출. 이벤트 세션의 PENDING·ANALYZING 문항을 FAILED로. 바꿨으면 True."""
+        changed = await self._repo.mark_analysis_failed(payload.qa_log_id, payload.session_id)
+        logger.info(
+            "answer analysis marked failed" if changed else "answer analysis not marked failed",
+            extra={"sessionId": payload.session_id, "qaLogId": payload.qa_log_id},
+        )
+        return changed
