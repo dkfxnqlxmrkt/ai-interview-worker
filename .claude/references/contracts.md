@@ -1,0 +1,200 @@
+# AI Worker 계약 요약
+
+AI Worker가 지켜야 하는 외부 계약(API·Kafka·DB)을 Confluence 설계 문서에서 뽑아 정리한 것이다.
+**원본은 Confluence다.** 이 파일과 원본이 다르면 원본을 따르고, `/spec-sync`로 이 파일을 갱신한다.
+
+| 문서 | 내용 | 링크 |
+| --- | --- | --- |
+| 2-1 | 아키텍처·ADR | https://dkfxnqlxmrkt.atlassian.net/wiki/spaces/AIS/pages/13991937 |
+| 3-1 | DB ERD·Flyway DDL | https://dkfxnqlxmrkt.atlassian.net/wiki/spaces/AIS/pages/38830087 |
+| 3-2 | REST·SSE API (3장: 내부 AI API) | https://dkfxnqlxmrkt.atlassian.net/wiki/spaces/AIS/pages/38830092 |
+| 3-3 | Kafka 이벤트·정합성 | https://dkfxnqlxmrkt.atlassian.net/wiki/spaces/AIS/pages/38961167 |
+| 4-2 | ELK 로그·CI/CD | https://dkfxnqlxmrkt.atlassian.net/wiki/spaces/AIS/pages/38633496 |
+| 4-3 | 테스트·k6 기준 | https://dkfxnqlxmrkt.atlassian.net/wiki/spaces/AIS/pages/38469643 |
+
+마지막 동기화: 2026-12-10 (3-1 v5, 3-2 v12, 3-3 v5, 4-2 v2, 4-3 v1)
+
+---
+
+## 1. 내부 동기 API (Core API → AI Worker, 3-2 문서 3장)
+
+- 내부망 전용(k3s ClusterIP, Ingress 없음), 인증 없음. 로컬 주소 `http://localhost:8000`
+- Core API 타임아웃: **연결 2초, 응답 15초**. Core API는 재시도하지 않는다. → Worker는 15초 안에 응답해야 하고, LLM 호출 타임아웃은 그보다 짧게 둔다.
+- Core API는 4xx·5xx·**계약과 다른 응답**을 모두 `503 AI_WORKER_UNAVAILABLE`로 처리한다. 응답 필드 이름·타입을 바꾸지 않는다.
+- 요청 헤더 `X-Trace-Id`를 받아 `contextvars`에 바인딩하고 로그에 남긴다.
+
+### `POST /ai/v1/questions/first`
+
+```json
+// 요청
+{ "occupation": "ICT", "experience": "EXPERIENCED" }
+// 응답 200
+{ "questionType": "MAIN", "questionText": "...", "knowledgeId": 8812 }
+```
+
+pgvector에서 직군·경력으로 필터링해 첫 질문을 고른다.
+
+### `POST /ai/v1/questions/next`
+
+```json
+// 요청
+{
+  "sessionId": 1024, "occupation": "ICT", "experience": "EXPERIENCED",
+  "nextStep": 2, "maxQuestions": 5,
+  "qaHistory": [
+    { "step": 1, "questionType": "MAIN", "questionText": "...", "answerText": "..." }
+  ]
+}
+// 응답 200
+{ "questionType": "FOLLOW_UP", "questionText": "...", "knowledgeId": 8812 }
+```
+
+- **꼬리질문 연속 1회 제한:** `qaHistory` 마지막이 `FOLLOW_UP`이면 반드시 `MAIN`을 반환한다.
+- 최대 문항 수 검사는 Core API가 한다. `maxQuestions`·`nextStep`은 남은 문항에 맞춰 질문을 고르는 참고값이다. (기본 5문항에서 본질문 최소 3개)
+- `knowledgeId`: 근거 `interview_knowledge.idx`. 꼬리질문은 **직전 본질문의 값**, 근거가 없으면 `null`.
+- `answerText`가 빈 문자열이면 무응답이다.
+
+### 공통 값
+
+| 필드 | 값 |
+| --- | --- |
+| `occupation` | `BM` `SM` `PS` `RND` `ICT` `ARD` `MM` (AI Hub 직군 코드) |
+| `experience` | `NEW` `EXPERIENCED` |
+| `questionType` | `MAIN` `FOLLOW_UP` |
+
+---
+
+## 2. Kafka (3-3 문서 1~3장)
+
+### 토픽
+
+| 토픽 | Producer | Key | Consumer Group | DLQ |
+| --- | --- | --- | --- | --- |
+| `answer.submitted` | Core API | `sessionId` | `ai-answer-analyzer` (Worker) | `answer.submitted.dlq` |
+| `interview.completed` | Core API | `sessionId` | `ai-report-generator` (Worker) | `interview.completed.dlq` |
+| `report.generated` | **Worker** | `userId` | `notification-sender` (Core API) | `report.generated.dlq` |
+
+- 토픽은 Core API가 선언한다(파티션 3, 복제 1). **Worker는 토픽을 만들지 않고 자동 생성에 의존하지 않는다.**
+- DLQ 이름은 `<원본>.dlq`, 원본과 **같은 파티션**에 적재한다.
+- 파티션이 3개이므로 Worker Pod는 3개까지만 병렬 소비 효과가 있다. (4-3 문서 k6 시나리오 2)
+
+### 헤더·직렬화
+
+| 헤더 | 값 |
+| --- | --- |
+| `X-Trace-Id` | 발행 시점 traceId. Consumer는 `contextvars`에 바인딩 |
+| `X-Event-Id` | 본문 `eventId`와 같은 UUID |
+| `X-Retry-Count` | 원본 발행 `0`. 재시도를 모두 실패해 DLQ에 적재할 때 `3`. 블로킹 재시도 중에는 바꾸지 않음 |
+
+- 비즈니스 로직(멱등성 등)은 **본문의** `eventId`·`traceId`를 쓴다. 헤더는 추적용.
+- 키는 문자열, 값은 UTF-8 JSON. `__TypeId__` 같은 타입 헤더는 없다.
+- `occurredAt`은 오프셋 포함 ISO-8601(`+09:00`). 발행마다 `eventId`는 새 UUID.
+- 이메일 등 개인정보를 이벤트에 넣지 않는다.
+
+### 이벤트 본문
+
+공통 봉투: `{ eventId, traceId, eventType, occurredAt, payload }`
+
+| eventType | payload |
+| --- | --- |
+| `ANSWER_SUBMITTED` | `sessionId, userId, qaLogId, step, occupation, experience, questionText, answerText` |
+| `INTERVIEW_COMPLETED` | `sessionId, userId, occupation, experience, totalQuestions` (`SKIPPED` 제외 문항 수). 같은 세션에 재발행될 수 있음 |
+| `REPORT_GENERATED` (Worker 발행) | `sessionId, userId, reportId, totalScore, status` — `status`는 `COMPLETED`/`FAILED`, `FAILED`면 `reportId`·`totalScore`는 `null` |
+
+### 정합성 정책
+
+1. **커밋 후 발행:** `report.generated`는 DB 커밋이 확정된 뒤 발행한다. Producer `acks=all`, `enable.idempotence=true`.
+2. **멱등성:** 모든 Consumer는 비즈니스 로직과 **같은 트랜잭션**에서
+   `INSERT INTO processed_events (event_id, consumer_group) VALUES (:eventId, :group) ON CONFLICT DO NOTHING`
+   을 실행하고, 반영 행이 0이면 즉시 건너뛴다. 자기 Consumer Group 이름으로만 기록한다.
+3. **레이스 컨디션 가드 (`interview.completed`):** 리포트 생성 전 세션의 `analysis_status IN ('PENDING','ANALYZING')` 문항을 확인 → 짧게 대기(Backoff) → 여전히 `PENDING`인 문항과 `FAILED` 문항을 리포트 워커가 **직접 채점**한 뒤 리포트 생성. `SKIPPED`는 제외.
+4. **Retry·DLQ:** 실패 시 Exponential Backoff `1초 → 2초 → 4초`, 최대 3회 재시도 후 `*.dlq` 적재. 역직렬화 실패·계약 위반처럼 재시도해도 성공할 수 없는 오류는 **재시도 없이** 바로 DLQ. DLQ 적재 시 `traceId`·`dlqTopic` 필드를 포함한 `ERROR` JSON 로그.
+   - `interview.completed`가 DLQ로 가면 세션을 `FAILED`로 바꾸고 `report.generated`(`status: FAILED`)를 발행한다.
+- 발행 유실 대비: `answer.submitted`가 유실돼도 리포트 워커가 `PENDING` 문항을 직접 채점하므로 복구된다.
+
+### Consumer별 처리
+
+**`answer.submitted` (`ai-answer-analyzer`)**
+- 문항 채점·피드백 생성 → `interview_qa_logs` 분석 필드 저장, `PENDING → ANALYZING → COMPLETED/FAILED`
+- 꼬리질문은 만들지 않는다. (동기 API `/questions/next` 담당)
+
+**`interview.completed` (`ai-report-generator`)**
+- 레이스 가드 후 종합 리포트(`category_scores` 포함) 저장 + 같은 트랜잭션에서 세션 `COMPLETED`, `completed_at` → 커밋 후 `report.generated`(`COMPLETED`) 발행
+- 리포트가 이미 있으면(`interview_reports.session_idx` UNIQUE, 재발행 이벤트) 새로 만들지 않고 상태 전환·발행만 한다.
+- 세션이 `FAILED`(타임아웃)여도 리포트 생성에 성공하면 `COMPLETED`로 복구한다.
+
+---
+
+## 3. DB 쓰기 책임·상태 전이 (3-3 문서 4장)
+
+Core API와 같은 PostgreSQL을 쓴다. **스키마는 backend Flyway가 원본이며 Worker는 DDL을 실행하지 않는다.**
+
+### Worker가 쓰는 것 (이 외에는 쓰지 않는다)
+
+| 테이블 | 컬럼 | 시점 |
+| --- | --- | --- |
+| `interview_qa_logs` | `score`, `ai_feedback`, `answer_summary`, `answer_emotions`, `answer_intents`, `analysis_status` | 두 Consumer |
+| `interview_reports` | 행 생성 (`total_score`, `category_scores`, `overall_feedback`, `strengths`, `weaknesses`) | `interview.completed` |
+| `interview_sessions` | `status → COMPLETED`, `completed_at` | 리포트 저장과 같은 트랜잭션 |
+| `interview_sessions` | `status → FAILED` | `interview.completed` DLQ 적재 시 |
+| `processed_events` | `(event_id, 자기 consumer_group)` | 각 Consumer |
+
+Core API 소유(쓰지 않음): 세션 생성·`IN_PROGRESS → ANALYZING`·`finished_at`, 문항 질문 행(`question_*`, `knowledge_idx`), 답변(`answer_text`, `answer_word_count`, `answer_time_sec`), `SKIPPED` 처리, 분석 타임아웃 `FAILED`.
+
+### 상태 전이
+
+```text
+세션: IN_PROGRESS ──finish──▶ ANALYZING ──리포트 저장──▶ COMPLETED
+                                 │  ▲                      ▲
+              DLQ 적재 / 타임아웃  ▼  │ finish 재호출          │ 늦게 성공한 리포트
+                               FAILED ─────────────────────┘
+
+문항(analysis_status): PENDING ─▶ ANALYZING ─▶ COMPLETED | FAILED
+                       PENDING(미답변) ──finish──▶ SKIPPED
+```
+
+- 상태 변경은 **조건부 갱신**(`UPDATE ... WHERE status = :expected`)으로 해서 동시 요청 시 한쪽만 성공하게 한다.
+- Core API는 `ANALYZING` 후 10분이 지나면 `FAILED`로 바꾼다(분석 타임아웃). 리포트 생성은 그 안에 끝나야 한다.
+
+### 주요 테이블 (Worker 관련 컬럼)
+
+```sql
+interview_sessions (idx, user_idx, occupation, experience, status, created_at, completed_at, finished_at)
+interview_qa_logs  (idx, session_idx, step, question_type, question_text, knowledge_idx,
+                    answer_text, answer_word_count, answer_time_sec,
+                    answer_emotions JSONB, answer_intents JSONB, answer_summary, ai_feedback,
+                    score DECIMAL(5,2), analysis_status, ...)  -- UNIQUE(session_idx, step)
+interview_reports  (idx, session_idx UNIQUE, total_score DECIMAL(5,2), category_scores JSONB,
+                    overall_feedback TEXT NOT NULL, strengths JSONB, weaknesses JSONB, created_at)
+interview_knowledge (idx, occupation, experience, intent_category, question_text, ideal_answer,
+                     answer_summary, embedding vector(768))  -- HNSW vector_cosine_ops
+processed_events   (event_id UUID, consumer_group VARCHAR(100), processed_at) -- PK(event_id, consumer_group)
+```
+
+- `knowledge_idx`는 FK가 없는 논리 참조다(ETL `TRUNCATE` 재적재 호환). 없는 idx일 수 있으므로 조회 결과가 비어도 실패하지 않게 한다.
+- `category_scores`: `{"expertise", "logic", "communication", "attitude"}`, 각 0~100. `score`·`total_score`는 0~100, 소수 둘째 자리.
+
+### 임베딩
+
+- `interview_knowledge.embedding`은 `ai-interview-data-pipeline`이 `jhgan/ko-sroberta-multitask`(768차원, `normalize_embeddings=True`)로 만들었다. **질의 임베딩도 같은 모델·정규화로 만든다.** 다른 모델로 바꾸면 지식 베이스 재적재가 필요하다.
+- 유사도는 코사인 거리(`<=>`), 직군·경력 메타데이터 필터를 함께 건다. 목표 `p95 < 50ms` (4-3 문서).
+
+---
+
+## 4. 로그 (4-2 문서 1장)
+
+- `python-json-logger`로 stdout JSON 한 줄 로그. 필드:
+  ```json
+  {"timestamp": "2026-12-03T12:15:00.123+09:00", "level": "ERROR", "service": "ai-worker",
+   "traceId": "9f8e7d6c5b4a3210", "sessionId": 1024, "dlqTopic": "answer.submitted.dlq",
+   "message": "..."}
+  ```
+- `traceId`는 HTTP `X-Trace-Id` 또는 Kafka 헤더에서 꺼내 `contextvars`로 모든 로그에 붙인다.
+- `dlqTopic` 필드가 있으면 Logstash가 `dlq_error` 태그를 붙인다 → DLQ 적재 로그에만 넣는다.
+
+## 5. 테스트 기준 (4-3 문서)
+
+- `pytest` + `httpx`: pgvector RAG 검색 결과 매핑, **LLM JSON 파싱 실패 시 예외 처리** 검증
+- DLQ: LLM 504 타임아웃 모킹 시 3회 재시도 후 `*.dlq` 격리 (Testcontainers Kafka)
+- AIS-21 DoD: 직전 문항이 `FOLLOW_UP`이면 `MAIN` 반환 테스트
+- AIS-22 DoD: 강제 오류 → 3회 재시도 → DLQ, 세션 `FAILED`·`report.generated(FAILED)` / 마지막 답변과 종료 이벤트 동시 발생 시 누락 없이 리포트 생성

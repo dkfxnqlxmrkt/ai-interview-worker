@@ -1,0 +1,25 @@
+#!/bin/sh
+
+# main, develop 브랜치로의 직접 Push를 차단한다.
+# (비공개 저장소에서는 GitHub Rulesets가 적용되지 않으므로 로컬 훅으로 대신 보호한다.)
+# 변경 사항은 작업 브랜치에서 PR을 통해 병합한다.
+
+PROTECTED_BRANCHES="main develop"
+
+# Git이 표준 입력으로 전달하는 형식:
+# <local ref> <local sha> <remote ref> <remote sha>
+while read -r LOCAL_REF LOCAL_SHA REMOTE_REF REMOTE_SHA; do
+    for BRANCH in $PROTECTED_BRANCHES; do
+        if [ "$REMOTE_REF" = "refs/heads/$BRANCH" ]; then
+            echo ""
+            echo "'$BRANCH' 브랜치에는 직접 Push할 수 없습니다."
+            echo ""
+            echo "작업 브랜치에서 Push한 뒤 PR을 생성하세요."
+            echo "예: git switch -c feature/ais-19-kafka-producer"
+            echo ""
+            exit 1
+        fi
+    done
+done
+
+exit 0

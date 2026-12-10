@@ -1,0 +1,41 @@
+
+#!/bin/sh
+
+# Git이 전달한 커밋 메시지 파일
+COMMIT_MSG_FILE="$1"
+
+# 자동 생성된 Merge Commit은 검사하지 않음
+MERGE_HEAD="$(git rev-parse --git-path MERGE_HEAD)"
+
+if [ -f "$MERGE_HEAD" ]; then
+    exit 0
+fi
+
+# 커밋 메시지 첫 번째 줄 추출
+SUBJECT=$(sed -n '1p' "$COMMIT_MSG_FILE" | tr -d '\r')
+
+# Conventional Commits 허용 형식
+PATTERN='^(feat|fix|refactor|docs|test|chore|build|ci|perf|style|revert)(\([a-z0-9][a-z0-9._/-]*\))?(!)?: .+'
+
+# 형식 검사
+if ! printf '%s\n' "$SUBJECT" | grep -Eq "$PATTERN"; then
+
+    echo ""
+    echo "잘못된 커밋 메시지 형식입니다."
+    echo ""
+    echo "작성 형식:"
+    echo "<type>(<scope>): <subject>"
+    echo ""
+    echo "허용 타입:"
+    echo "feat, fix, refactor, docs, test,"
+    echo "chore, build, ci, perf, style, revert"
+    echo ""
+    echo "작성 예시:"
+    echo "feat(auth): 로그인 기능 추가"
+    echo "fix: 토큰 만료 오류 수정"
+    echo ""
+
+    exit 1
+fi
+
+exit 0
