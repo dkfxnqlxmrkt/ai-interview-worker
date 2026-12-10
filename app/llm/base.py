@@ -60,17 +60,60 @@ class AnswerEvaluationRequest(BaseModel):
 
 
 class AnswerEvaluation(BaseModel):
-    """문항 채점 결과. 저장은 AIS-22 Consumer가 한다."""
+    """문항 채점 결과. answer.submitted Consumer가 interview_qa_logs에 저장한다."""
+
+    model_config = ConfigDict(str_strip_whitespace=True)
 
     score: float = Field(ge=0, le=100)
     feedback: str = Field(min_length=1)
     summary: str = Field(min_length=1)
 
 
+class ReportItem(BaseModel):
+    """종합 리포트 입력의 문항 1개 (채점이 끝난 문항만. SKIPPED 제외)."""
+
+    step: int
+    question_type: QuestionType
+    question_text: str
+    answer_text: str  # 빈 문자열은 무응답
+    score: float = Field(ge=0, le=100)
+    feedback: str
+
+
+class ReportRequest(BaseModel):
+    occupation: Occupation
+    experience: Experience
+    items: list[ReportItem] = Field(min_length=1)
+
+
+class CategoryScores(BaseModel):
+    """3-2 문서 2-2 categoryScores. 각 0~100."""
+
+    expertise: float = Field(ge=0, le=100)
+    logic: float = Field(ge=0, le=100)
+    communication: float = Field(ge=0, le=100)
+    attitude: float = Field(ge=0, le=100)
+
+
+class ReportResult(BaseModel):
+    """종합 리포트 LLM 결과. total_score는 LLM이 아니라 문항 점수 평균으로 코드가 계산한다."""
+
+    model_config = ConfigDict(str_strip_whitespace=True)
+
+    category_scores: CategoryScores
+    overall_feedback: str = Field(min_length=1)
+    strengths: list[str] = Field(min_length=1, max_length=5)
+    weaknesses: list[str] = Field(min_length=1, max_length=5)
+
+
 class LLMAdapter(Protocol):
     async def generate_follow_up(self, request: FollowUpRequest) -> FollowUpQuestion: ...
 
     async def evaluate_answer(self, request: AnswerEvaluationRequest) -> AnswerEvaluation: ...
+
+    async def generate_report(self, request: ReportRequest) -> ReportResult:
+        """종합 리포트(범주 점수·총평·강점·약점). Kafka Consumer가 비동기로 호출한다."""
+        ...
 
     async def aclose(self) -> None:
         """HTTP 클라이언트 등 자원 정리."""

@@ -2,7 +2,7 @@
 
 - structured outputs: `format`에 결과 모델의 JSON Schema를 넘겨 JSON 출력을 강제한다.
 - 타임아웃은 작업별로 다르다. 꼬리질문(동기 API)은 Core API 응답 한도(15초)보다 짧게,
-  채점(Kafka Consumer, 비동기)은 CPU 소형 모델 실측에 맞춰 길게 둔다.
+  채점·종합 리포트(Kafka Consumer, 비동기)는 CPU 소형 모델 실측에 맞춰 길게 둔다.
   asyncio.timeout과 httpx 요청 타임아웃 모두 해당 작업 값으로 요청마다 지정한다.
 - `keep_alive`를 매 요청에 실어 유휴 후 모델이 내려가지 않게 하고, 기동 시 `warm_up()`으로
   모델을 미리 메모리에 올린다. (`warm_up`은 LLMAdapter 프로토콜 밖의 Ollama 전용 기능)
@@ -28,15 +28,24 @@ from app.llm.base import (
     LLMResponseParseError,
     LLMTimeoutError,
     LLMUnavailableError,
+    ReportRequest,
+    ReportResult,
 )
 from app.llm.parsing import parse_llm_json
-from app.llm.prompts import ChatMessage, build_evaluation_messages, build_follow_up_messages
+from app.llm.prompts import (
+    ChatMessage,
+    build_evaluation_messages,
+    build_follow_up_messages,
+    build_report_messages,
+)
 
 logger = logging.getLogger(__name__)
 
 DEFAULT_TEMPERATURE = 0.2
 # 채점 타임아웃 미지정 시 값 (Settings.llm_evaluation_timeout_seconds 기본값과 같다)
 DEFAULT_EVALUATION_TIMEOUT_SECONDS = 60.0
+# 리포트 타임아웃 미지정 시 값 (Settings.llm_report_timeout_seconds 기본값과 같다)
+DEFAULT_REPORT_TIMEOUT_SECONDS = 120.0
 # 기동 워밍업 한도. 실측: 모델 로드 3.4s + 첫 프롬프트 처리 약 11s (2026-12-10, qwen2.5:3b, CPU)
 DEFAULT_WARM_UP_TIMEOUT_SECONDS = 60.0
 # 워밍업은 실제 꼬리질문 프롬프트를 1토큰만 생성시킨다. (시스템 프롬프트 처리·런타임 초기화)
@@ -57,6 +66,7 @@ class OllamaAdapter:
         follow_up_timeout_seconds: float,
         *,
         evaluation_timeout_seconds: float = DEFAULT_EVALUATION_TIMEOUT_SECONDS,
+        report_timeout_seconds: float = DEFAULT_REPORT_TIMEOUT_SECONDS,
         keep_alive: str | None = None,
         warm_up_timeout_seconds: float = DEFAULT_WARM_UP_TIMEOUT_SECONDS,
         client: httpx.AsyncClient | None = None,
@@ -67,6 +77,7 @@ class OllamaAdapter:
         self._model = model
         self._follow_up_timeout_seconds = follow_up_timeout_seconds
         self._evaluation_timeout_seconds = evaluation_timeout_seconds
+        self._report_timeout_seconds = report_timeout_seconds
         self._warm_up_timeout_seconds = warm_up_timeout_seconds
         self._keep_alive = keep_alive
         self._temperature = temperature
@@ -75,7 +86,12 @@ class OllamaAdapter:
         # 가장 긴 작업 기준으로 둔다.
         self._client = client or httpx.AsyncClient(
             timeout=httpx.Timeout(
-                max(follow_up_timeout_seconds, evaluation_timeout_seconds, warm_up_timeout_seconds)
+                max(
+                    follow_up_timeout_seconds,
+                    evaluation_timeout_seconds,
+                    report_timeout_seconds,
+                    warm_up_timeout_seconds,
+                )
             )
         )
 
@@ -93,6 +109,14 @@ class OllamaAdapter:
             build_evaluation_messages(request),
             AnswerEvaluation,
             self._evaluation_timeout_seconds,
+        )
+
+    async def generate_report(self, request: ReportRequest) -> ReportResult:
+        return await self._chat(
+            "generate_report",
+            build_report_messages(request),
+            ReportResult,
+            self._report_timeout_seconds,
         )
 
     async def warm_up(self) -> bool:
