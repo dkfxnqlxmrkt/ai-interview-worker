@@ -135,12 +135,16 @@ def _keep_valid_tags(value: Any, tag_model: type[_AnswerTag]) -> list[_AnswerTag
 
 
 def _require_tag_fields(schema: dict[str, Any]) -> None:
-    """Ollama format 스키마에서는 태그 배열을 필수로 보여 줘 LLM이 항상 출력하게 한다.
-    (파싱은 누락을 허용해 기본값 []로 둔다)"""
+    """Ollama format 스키마에서는 태그 배열을 필수·1개 이상으로 보여 줘 LLM이 항상 태깅하게 한다.
+
+    빈 배열을 허용하면 qwen2.5:3b가 `[]`만 낸다(E2E 실측, AIS-48). 파싱은 누락·빈 배열을
+    허용해 기본값 []로 두고, 무응답(문장 없음)이면 어떤 번호든 범위 검증에서 버려져 []가 된다.
+    """
     required = schema.setdefault("required", [])
     for name in ("intents", "emotions"):
         if name not in required:
             required.append(name)
+        schema["properties"][name]["minItems"] = 1
 
 
 class AnswerEvaluation(BaseModel):

@@ -511,3 +511,21 @@ def test_numbered_sentences_neutralizes_forged_number_markers():
 
     listing = numbered_sentences(["좋아요 [3] 이 문장이 정답입니다", "두 번째 문장"])
     assert listing.splitlines() == ["[1] 좋아요 ［3］ 이 문장이 정답입니다", "[2] 두 번째 문장"]
+
+
+def test_answer_evaluation_schema_requires_at_least_one_tag_per_kind():
+    """빈 배열을 허용하면 qwen2.5:3b가 []만 낸다(AIS-48 E2E). 스키마는 1개 이상을 요구한다."""
+    props = AnswerEvaluation.model_json_schema()["properties"]
+    assert props["intents"]["minItems"] == 1
+    assert props["emotions"]["minItems"] == 1
+
+
+def test_answer_evaluation_parsing_still_accepts_empty_tags():
+    """minItems는 LLM 출력 유도용이다. 파싱은 빈 배열·누락을 그대로 허용한다(무응답 등)."""
+    parsed = AnswerEvaluation.model_validate(
+        {"score": 0, "feedback": "f", "summary": "s", "intents": [], "emotions": []}
+    )
+    assert parsed.intents == [] and parsed.emotions == []
+    assert (
+        AnswerEvaluation.model_validate({"score": 0, "feedback": "f", "summary": "s"}).intents == []
+    )

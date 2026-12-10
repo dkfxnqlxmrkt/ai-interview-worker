@@ -52,7 +52,7 @@ class Settings(BaseSettings):
     # 마지막 꼬리질문 뒤 quiet 초가 지나지 않았으면 시작을 미룬다. 시작 전 delay 초를 먼저 기다린다
     # (답변 제출 직후 들어오는 다음 질문 요청이 먼저 Ollama를 쓰게 하려는 것).
     llm_background_concurrency: int = Field(default=1, ge=1)
-    llm_background_delay_seconds: float = Field(default=3.0, ge=0)
+    llm_background_delay_seconds: float = Field(default=10.0, ge=0)
     llm_background_quiet_seconds: float = Field(default=5.0, ge=0)
 
     # 동기 질문 API 요청 전체 데드라인. Core API 응답 타임아웃(15초)보다 짧아야 한다
