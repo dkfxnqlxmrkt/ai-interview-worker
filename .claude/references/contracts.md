@@ -12,7 +12,7 @@ AI Worker가 지켜야 하는 외부 계약(API·Kafka·DB)을 Confluence 설계
 | 4-2 | ELK 로그·CI/CD | https://dkfxnqlxmrkt.atlassian.net/wiki/spaces/AIS/pages/38633496 |
 | 4-3 | 테스트·k6 기준 | https://dkfxnqlxmrkt.atlassian.net/wiki/spaces/AIS/pages/38469643 |
 
-마지막 동기화: 2026-12-10 (3-1 v5, 3-2 v12, 3-3 v5, 4-2 v2, 4-3 v1)
+마지막 동기화: 2026-12-10 (3-1 v5, 3-2 v13, 3-3 v5, 4-2 v2, 4-3 v1)
 
 ---
 
@@ -53,6 +53,23 @@ pgvector에서 직군·경력으로 필터링해 첫 질문을 고른다.
 - 최대 문항 수 검사는 Core API가 한다. `maxQuestions`·`nextStep`은 남은 문항에 맞춰 질문을 고르는 참고값이다. (기본 5문항에서 본질문 최소 3개)
 - `knowledgeId`: 근거 `interview_knowledge.idx`. 꼬리질문은 **직전 본질문의 값**, 근거가 없으면 `null`.
 - `answerText`가 빈 문자열이면 무응답이다.
+
+### Worker 오류 응답 (3-2 문서 3-3)
+
+Core API는 본문을 해석하지 않고 상태 코드로만 처리한다(4xx·5xx → 503, 시간 초과 → 504). 본문은 로그 추적용이다.
+
+```json
+{ "code": "KNOWLEDGE_NOT_FOUND", "message": "...", "traceId": "9f8e7d6c5b4a3210" }
+```
+
+| HTTP | code | 상황 |
+| --- | --- | --- |
+| `422` | `INVALID_INPUT` | 요청 형식·값 검증 실패 (입력값은 본문에 담지 않음) |
+| `503` | `KNOWLEDGE_NOT_FOUND` | 해당 직군·경력에 출제할 질문이 남아 있지 않음 |
+| `503` | `DEADLINE_EXCEEDED` | 요청 처리 시간이 13초(`REQUEST_DEADLINE_SECONDS`)를 넘김 |
+| `500` | `INTERNAL_ERROR` | 그 밖의 오류 (DB 장애 등) |
+
+- `/next`에서 LLM 호출이 실패하면(시간 초과·오류·형식 위반) 오류로 응답하지 않고 본질문(`MAIN`)을 반환한다.
 
 ### 공통 값
 
