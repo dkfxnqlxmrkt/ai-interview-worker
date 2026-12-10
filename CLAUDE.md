@@ -15,25 +15,27 @@ AI 면접 시스템의 AI Worker(FastAPI) 레포지토리. Core API(Spring Boot)
 
 ## 기술 스택
 
-- Python 3.13, FastAPI, Pydantic v2, uvicorn
-- PostgreSQL + pgvector (`ai-interview-infra` docker compose의 `localhost:5432`)
-- Kafka (`localhost:9092`, KRaft 단일 브로커)
-- 임베딩: `sentence-transformers` `jhgan/ko-sroberta-multitask` (768차원, data-pipeline과 같은 모델)
-- LLM: Ollama/외부 LLM을 바꿀 수 있는 LLM Adapter 인터페이스
+- Python 3.13, FastAPI, Pydantic v2 / pydantic-settings, uvicorn
+- 패키지 관리: `pip` + `pyproject.toml` (venv `.venv`)
+- DB: PostgreSQL + pgvector, **psycopg3 async(`AsyncConnectionPool`) + raw SQL** (ORM 없음). `localhost:5432` (`ai-interview-infra` docker compose)
+- Kafka (`localhost:9092`, KRaft 단일 브로커) — 클라이언트는 AIS-22에서 정한다
+- 임베딩: `sentence-transformers` `jhgan/ko-sroberta-multitask` (768차원, data-pipeline과 같은 모델), CPU torch
+- LLM: `LLMAdapter` 프로토콜. 기본 구현 Ollama(`qwen2.5:3b`, `/api/chat` + JSON Schema `format`), 테스트용 `FakeLLMAdapter`
 - 로그: `python-json-logger` stdout JSON, `contextvars` traceId
-- 테스트: `pytest`, `httpx`, Testcontainers(PostgreSQL·Kafka)
+- 테스트: `pytest`, `pytest-asyncio`, `httpx`(ASGITransport), Testcontainers(PostgreSQL·Kafka)
 - 포맷·린트: Ruff
-
-> Kafka 클라이언트, DB 접근 방식(SQLAlchemy/psycopg), 패키지 관리 도구 등 위에 없는 선택은 AIS-21에서 정한다. 정한 뒤 이 절과 아래 "주요 명령어"·"프로젝트 구조"를 실제 내용으로 갱신한다.
 
 ## 주요 명령어
 
 ```bash
 python3.13 -m venv .venv && source .venv/bin/activate
+pip install torch --index-url https://download.pytorch.org/whl/cpu   # CPU torch 먼저 (CUDA 휠 방지)
 pip install -e ".[dev]"                     # 의존성 (pyproject.toml)
 uvicorn app.main:app --reload --port 8000   # 로컬 실행 (backend AI_WORKER_BASE_URL 기본값이 :8000)
-pytest                                      # 전체 테스트
+pytest                                      # 전체 테스트 (llm 마커 제외)
 pytest tests/unit                           # 단위 테스트만 (Docker 불필요)
+pytest -m integration                       # Testcontainers 통합 테스트만
+pytest -m llm                               # 실제 Ollama 호출 테스트 (Ollama 실행 필요)
 pytest -k <이름>                             # 단일 테스트
 ruff format . && ruff check --fix .         # 포맷·린트
 ```
@@ -41,19 +43,40 @@ ruff format . && ruff check --fix .         # 포맷·린트
 - 통합 테스트는 Docker가 실행 중이어야 한다. (Testcontainers가 `pgvector/pgvector:pg17`·`apache/kafka:3.8.0`을 띄운다 — backend와 같은 이미지)
 - 통합 테스트 DB 스키마는 backend의 Flyway SQL(`../ai-interview-backend/src/main/resources/db/migration/V*.sql`)을 순서대로 적용해 만든다. 스키마를 직접 정의하지 않는다.
 - 단위 테스트에서 LLM·임베딩 모델은 가짜 구현(fake)으로 바꾼다. 실제 LLM을 호출하는 테스트는 기본 실행에서 빼고 마커로 분리한다.
-- 로컬 실행 환경변수는 `.env.example`에 키만 둔다. (`.env`는 읽지도 커밋하지도 않는다)
+- 로컬 실행 환경변수는 아래 "환경변수" 절의 키를 쓴다. 앱은 로컬 실행 편의를 위해 `.env`를 읽지만, Claude는 `.env`를 읽지 않고(권한 규칙으로 차단) 커밋하지 않는다.
+- 로컬 LLM: `ollama pull qwen2.5:3b` 후 `ollama serve`. Ollama 없이 띄우려면 `LLM_PROVIDER=fake`.
 
-## 프로젝트 구조 (AIS-21에서 확정)
+## 환경변수
+
+| 키 | 기본값 | 설명 |
+| --- | --- | --- |
+| `DB_HOST` `DB_PORT` `DB_NAME` `DB_USER` | `localhost` `5432` `ai_interview` `ai_interview` | data-pipeline과 같은 키 |
+| `DB_PASSWORD` | (필수) | 없으면 기동 시 설정 단계에서 실패 |
+| `EMBEDDING_MODEL_NAME` | `jhgan/ko-sroberta-multitask` | 지식 베이스 적재 모델과 같아야 한다 |
+| `LLM_PROVIDER` | `ollama` | `ollama` \| `fake` |
+| `OLLAMA_BASE_URL` | `http://localhost:11434` | |
+| `LLM_MODEL` | `qwen2.5:3b` | |
+| `LLM_TIMEOUT_SECONDS` | `8` | Core API 응답 타임아웃(15초)보다 작아야 한다 (0 < x < 15) |
+| `RAG_CANDIDATE_LIMIT` | `10` | 본질문 유사도 후보 수 |
+| `DB_POOL_TIMEOUT_SECONDS` | `3` | 풀에서 커넥션을 기다리는 최대 시간 |
+| `DB_STATEMENT_TIMEOUT_MS` | `2000` | 쿼리 1건 최대 실행 시간 (`statement_timeout`) |
+| `REQUEST_DEADLINE_SECONDS` | `13` | 질문 API 요청 전체 데드라인 (15초 미만) |
+| `LOG_LEVEL` | `INFO` | |
+
+새 설정은 `app/core/config.py`의 `Settings`와 이 표에 함께 추가한다.
+
+## 프로젝트 구조
 
 ```
 app/
   main.py            # FastAPI 앱, lifespan에서 Consumer 시작·종료
-  api/               # /ai/v1/questions 라우터, 요청·응답 스키마(계약 그대로)
-  rag/               # 임베딩, pgvector 검색
-  llm/               # LLM Adapter 인터페이스·구현, 프롬프트 템플릿, 응답 JSON 파싱
+  api/               # /ai/v1/questions 라우터, 요청·응답 스키마(계약 그대로), 에러 응답
+  questions/         # 질문 선택 규칙(policy, 순수 로직)과 QuestionService
+  rag/               # 임베딩, pgvector 검색 (base.py: 인터페이스)
+  llm/               # LLM Adapter 인터페이스(base.py)·구현, 프롬프트 템플릿, 응답 JSON 파싱
   consumers/         # answer.submitted, interview.completed Consumer, 재시도·DLQ, 멱등성
   scoring/           # 문항 채점·종합 리포트 생성 (Consumer와 분리해 단위 테스트)
-  db/                # 커넥션, 리포지토리(Worker 쓰기 책임 범위만)
+  db/                # 커넥션 풀(pool.py), 리포지토리(Worker 쓰기 책임 범위만)
   core/              # 설정(pydantic-settings), JSON 로깅, traceId contextvars
 tests/unit/  tests/integration/
 ```
@@ -83,7 +106,7 @@ tests/unit/  tests/integration/
 ### 로그·보안
 - 모든 로그는 JSON 한 줄, `service: "ai-worker"`, `traceId` 포함. `dlqTopic` 필드는 DLQ 적재 로그에만 넣는다.
 - 답변 원문·LLM 프롬프트 전문·개인정보를 INFO 로그에 남기지 않는다. 필요하면 길이·ID만 남긴다.
-- API Key·비밀번호는 환경변수로 주입한다. `.env`를 읽거나 커밋하지 않는다.
+- API Key·비밀번호는 환경변수로 주입한다. Claude는 `.env`를 읽지 않고, `.env`는 커밋하지 않는다.
 
 ## 서브에이전트 작업 방식
 
@@ -91,7 +114,7 @@ tests/unit/  tests/integration/
 
 | 에이전트 | 담당 | 쓰기 |
 | --- | --- | --- |
-| `rag-llm-engineer` | `app/api`, `app/rag`, `app/llm`, `app/core` — 질문 API, pgvector 검색, LLM Adapter·프롬프트 (AIS-21) | O |
+| `rag-llm-engineer` | `app/api`, `app/questions`, `app/rag`, `app/llm`, `app/core` — 질문 API, pgvector 검색, LLM Adapter·프롬프트 (AIS-21) | O |
 | `kafka-consumer-engineer` | `app/consumers`, `app/scoring`, `app/db` — Consumer, 재시도·DLQ, 멱등성, 레이스 가드 (AIS-22) | O |
 | `test-engineer` | `tests/` — pytest 단위·통합 테스트 작성·실행, 실패 원인 보고 | `tests/`만 |
 | `contract-reviewer` | 변경을 contracts.md·Confluence와 대조해 계약 위반·쓰기 책임 위반·정합성 버그 보고 | X (읽기 전용) |
