@@ -8,6 +8,7 @@ import pytest
 from app.core.enums import Experience, Occupation
 from app.rag.base import EMBEDDING_DIMENSION, KnowledgeItem
 from app.rag.repository import (
+    _CANONICAL,
     FIND_BY_QUESTION_TEXT_SQL,
     PICK_RANDOM_SQL,
     SEARCH_SIMILAR_SQL,
@@ -91,6 +92,16 @@ def test_to_query_vector_rejects_wrong_dimension() -> None:
     assert to_query_vector([0.0] * EMBEDDING_DIMENSION).dtype == np.float32
     with pytest.raises(ValueError):
         to_query_vector([0.0] * 10)
+
+
+@pytest.mark.parametrize("sql", [PICK_RANDOM_SQL, SEARCH_SIMILAR_SQL])
+def test_selection_queries_restrict_to_canonical_rows(sql: str) -> None:
+    """AIS-40: 본질문 선택은 같은 원문 중 최소 idx 행만 대상으로 한다."""
+    assert _CANONICAL in sql
+
+
+def test_reverse_lookup_query_has_no_canonical_clause() -> None:
+    assert _CANONICAL not in FIND_BY_QUESTION_TEXT_SQL
 
 
 @pytest.mark.parametrize("sql", [PICK_RANDOM_SQL, SEARCH_SIMILAR_SQL, FIND_BY_QUESTION_TEXT_SQL])

@@ -37,7 +37,10 @@ class KnowledgeRepository(Protocol):
         experience: Experience,
         exclude_question_texts: Sequence[str] = (),
     ) -> KnowledgeItem | None:
-        """필터 안에서 무작위 1건. 제외 목록의 질문은 고르지 않는다. 없으면 None."""
+        """필터 안의 정규 행에서 무작위 1건. 제외 목록의 질문은 고르지 않는다. 없으면 None.
+
+        정규 행: 원문이 같은 행 중 idx가 가장 작은 행.
+        """
         ...
 
     async def search_similar(
@@ -48,7 +51,7 @@ class KnowledgeRepository(Protocol):
         exclude_question_texts: Sequence[str] = (),
         limit: int = 10,
     ) -> list[KnowledgeItem]:
-        """코사인 거리(<=>) 오름차순. 제외 목록의 질문은 빼고 최대 limit건."""
+        """정규 행만 코사인 거리(<=>) 오름차순. 제외 목록의 질문은 빼고 최대 limit건."""
         ...
 
     async def find_by_question_text(
@@ -57,5 +60,5 @@ class KnowledgeRepository(Protocol):
         occupation: Occupation,
         experience: Experience,
     ) -> KnowledgeItem | None:
-        """질문 원문이 정확히 같은 행. 본질문은 원문 그대로 출제하므로 knowledgeId 역조회에 쓴다."""
+        """질문 원문이 정확히 같은 정규 행(가장 작은 idx). 꼬리질문 knowledgeId 역조회에 쓴다."""
         ...

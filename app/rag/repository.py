@@ -2,6 +2,9 @@
 
 - 모든 조회는 occupation·experience 필터를 건다.
 - embedding 컬럼은 조회하지 않는다(검색 정렬에만 쓴다).
+- 같은 직군·경력에 원문이 같은 행이 여러 개면 idx가 가장 작은 행을 정규 행으로 본다.
+  본질문 선택(pick_random·search_similar)은 정규 행만 고르고, 역조회(find_by_question_text)도
+  정규 행을 돌려주므로 꼬리질문 knowledgeId가 직전 본질문과 같다. (AIS-40)
 - 쓰기·DDL 없음.
 """
 
@@ -20,19 +23,27 @@ _COLUMNS = (
 )
 _FILTER = "occupation = %(occupation)s AND experience = %(experience)s"
 _EXCLUDE = "NOT (question_text = ANY(%(exclude)s::text[]))"
+# 바깥 테이블 별칭은 k. 원문이 같은 행 중 idx가 더 작은 행이 있으면 정규 행이 아니다.
+_CANONICAL = """NOT EXISTS (
+    SELECT 1 FROM interview_knowledge dup
+    WHERE dup.occupation = k.occupation
+      AND dup.experience = k.experience
+      AND dup.question_text = k.question_text
+      AND dup.idx < k.idx
+)"""
 
 PICK_RANDOM_SQL = f"""
 SELECT {_COLUMNS}
-FROM interview_knowledge
-WHERE {_FILTER} AND {_EXCLUDE}
+FROM interview_knowledge k
+WHERE {_FILTER} AND {_EXCLUDE} AND {_CANONICAL}
 ORDER BY random()
 LIMIT 1
 """
 
 SEARCH_SIMILAR_SQL = f"""
 SELECT {_COLUMNS}
-FROM interview_knowledge
-WHERE {_FILTER} AND {_EXCLUDE}
+FROM interview_knowledge k
+WHERE {_FILTER} AND {_EXCLUDE} AND {_CANONICAL}
 ORDER BY embedding <=> %(embedding)s
 LIMIT %(limit)s
 """

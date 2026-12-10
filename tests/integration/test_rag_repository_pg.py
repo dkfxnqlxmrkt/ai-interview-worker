@@ -155,8 +155,9 @@ async def test_pick_random_with_empty_exclude_returns_row_in_combo(repo, seeded)
         assert item is not None
         assert (item.occupation, item.experience) == (OCC.value, EXP.value)
         seen.add(item.idx)
-    allowed = {*seeded["main"], seeded["duplicate"]}
-    assert seen <= allowed
+    # 중복 행은 비정규(idx가 더 큼)라 선택 대상이 아니다
+    assert seeded["duplicate"] > seeded["main"][3]
+    assert seen <= set(seeded["main"])
     assert len(seen) > 1  # ORDER BY random()
 
 
@@ -191,8 +192,9 @@ async def test_search_similar_orders_by_cosine_distance(repo, seeded) -> None:
     main = seeded["main"]
     assert items[0].idx == main[1]
     assert items[1].idx == main[2]
-    # 나머지(축 0, 3, 중복 3)는 거리가 같아 순서는 보장하지 않는다
-    assert {i.idx for i in items[2:]} == {main[0], main[3], seeded["duplicate"]}
+    # 나머지(축 0, 3)는 거리가 같아 순서는 보장하지 않는다. 비정규 중복 행은 빠진다.
+    assert {i.idx for i in items[2:]} == {main[0], main[3]}
+    assert seeded["duplicate"] not in {i.idx for i in items}
 
 
 async def test_search_similar_filters_combo_even_if_other_rows_are_closer(repo, seeded) -> None:
@@ -233,6 +235,48 @@ async def test_search_similar_maps_all_columns(repo, seeded) -> None:
         ideal_answer="모범 답안 0",
         answer_summary="요약 0",
     )
+
+
+# --- 정규 행 (AIS-40: 같은 원문이면 가장 작은 idx 행만 본질문 후보) ---
+
+
+async def test_pick_random_never_returns_non_canonical_duplicate(repo, seeded) -> None:
+    """다른 행을 모두 제외해 중복 원문만 남겨도 정규(작은 idx) 행만 나온다."""
+    assert seeded["duplicate"] > seeded["main"][3]
+    for _ in range(20):
+        item = await repo.pick_random(OCC, EXP, exclude_question_texts=QUESTIONS[:3])
+        assert item is not None
+        assert item.idx == seeded["main"][3]
+
+
+async def test_search_similar_prefers_canonical_row_even_if_duplicate_is_closest(
+    repo, seeded
+) -> None:
+    """질의가 중복 행 벡터(축 3)와 정확히 같아도 비정규 행 대신 정규 행이 나온다."""
+    items = await repo.search_similar(_query(3), OCC, EXP, limit=10)
+    ids = [i.idx for i in items]
+    assert ids[0] == seeded["main"][3]
+    assert seeded["duplicate"] not in ids
+    assert len(set(i.question_text for i in items)) == len(items)
+
+
+async def test_canonical_is_decided_within_occupation_and_experience(repo, seeded) -> None:
+    """같은 원문이 다른 직군·경력에 더 작은 idx로 있어도 그 조합 안에서는 그 행이 정규다."""
+    # other_exp/other_occ는 QUESTIONS[0]과 같은 원문이지만 idx가 main[0]보다 크다.
+    # 반대로 main[0]이 더 작아도 다른 조합 행이 가려지면 안 된다.
+    assert seeded["other_exp"] > seeded["main"][0]
+    other_exp = await repo.search_similar(_query(0), *COMBO_REPO_OTHER_EXP, limit=10)
+    other_occ = await repo.search_similar(_query(0), *COMBO_REPO_OTHER_OCC, limit=10)
+    assert [i.idx for i in other_exp] == [seeded["other_exp"]]
+    assert [i.idx for i in other_occ] == [seeded["other_occ"]]
+
+
+async def test_selected_main_knowledge_id_matches_reverse_lookup(repo, seeded) -> None:
+    """선택 쿼리가 돌려준 행 idx와 원문 역조회 idx가 항상 같다 (꼬리질문 knowledgeId 일치)."""
+    items = await repo.search_similar(_query(0), OCC, EXP, limit=10)
+    for item in items:
+        found = await repo.find_by_question_text(item.question_text, OCC, EXP)
+        assert found is not None and found.idx == item.idx
 
 
 # --- find_by_question_text ---

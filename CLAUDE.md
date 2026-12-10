@@ -98,6 +98,11 @@ tests/unit/  tests/integration/
 - 답변 원문·LLM 프롬프트 전문·개인정보를 INFO 로그에 남기지 않는다. 필요하면 길이·ID만 남긴다.
 - API Key·비밀번호는 환경변수로 주입한다. Claude는 `.env`를 읽지 않고, `.env`는 커밋하지 않는다.
 
+## 언어
+
+- 응답·질문(AskUserQuestion 포함)·결과 보고는 한국어로 한다. 사용자 메시지가 슬래시 명령뿐이어도 같다.
+- 코드 식별자·명령어·파일 경로·로그 원문은 그대로 둔다.
+
 ## 서브에이전트 작업 방식
 
 메인 세션은 **조율자**다. 구현·테스트·리뷰는 서브에이전트(`rag-llm-engineer`, `kafka-consumer-engineer`, `test-engineer`, `contract-reviewer`)에 맡기고 결과를 확인·통합한다. 흐름과 위임 규칙은 `/implement AIS-n` 스킬에 있다.
