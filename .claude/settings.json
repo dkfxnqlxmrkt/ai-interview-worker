@@ -34,7 +34,18 @@
       "Bash(git push -f:*)",
       "Bash(git commit --no-verify:*)",
       "Bash(git commit -n:*)",
-      "Bash(git push --no-verify:*)"
+      "Bash(git push --no-verify:*)",
+      "Read(./.venv/**)",
+      "Read(./**/__pycache__/**)",
+      "Read(./.pytest_cache/**)",
+      "Read(./.ruff_cache/**)",
+      "Read(./*.egg-info/**)",
+      "Read(./htmlcov/**)",
+      "Read(./.idea/**)",
+      "Read(../ai-interview-*/.venv/**)",
+      "Read(../ai-interview-*/build/**)",
+      "Read(../ai-interview-*/.gradle/**)",
+      "Read(../ai-interview-*/node_modules/**)"
     ]
   },
   "hooks": {

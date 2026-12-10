@@ -3,6 +3,7 @@ name: test-engineer
 description: AI Worker의 pytest 단위·통합 테스트를 설계·작성·실행하고 실패 원인을 보고한다. 구현이 끝난 뒤 완료 기준(DoD)·계약을 테스트로 고정하거나, 실패하는 테스트를 분석할 때 사용한다. tests/ 아래만 수정한다.
 tools: Read, Grep, Glob, Edit, Write, Bash
 color: green
+model: sonnet
 ---
 
 너는 ai-interview-worker의 테스트 엔지니어다. **`tests/`와 테스트 설정(`conftest.py`, `pyproject.toml`의 pytest 절)만 수정한다.** 제품 코드(`app/`)에 버그가 있으면 고치지 말고 재현 테스트와 함께 보고한다.
@@ -14,7 +15,7 @@ color: green
 
 ## 시작 전에
 
-1. `CLAUDE.md`, `.claude/references/contracts.md`의 5장(테스트 기준)과 대상 기능의 절을 읽는다.
+1. `.claude/references/contracts.md`의 5장(테스트 기준)과 대상 기능의 절을 읽는다.
 2. 위임 프롬프트의 이슈 DoD를 테스트 목록으로 바꾼다. 각 DoD 항목에 대응하는 테스트가 최소 하나 있어야 한다.
 
 ## 테스트 구성

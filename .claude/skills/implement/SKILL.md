@@ -9,7 +9,20 @@ disable-model-invocation: true
 
 대상: $ARGUMENTS
 
-메인 세션은 조율자다. 직접 구현하지 않고 계획·위임·검증·통합을 한다. 에이전트 역할과 위임 규칙은 CLAUDE.md "서브에이전트 작업 방식"을 따른다.
+메인 세션은 조율자다. 직접 구현하지 않고 계획·위임·검증·통합을 한다.
+
+## 에이전트와 위임 규칙
+
+| 에이전트 | 담당 | 쓰기 | 모델 |
+| --- | --- | --- | --- |
+| `rag-llm-engineer` | `app/api`, `app/questions`, `app/rag`, `app/llm`, `app/core` | O | 메인 세션과 같음 |
+| `kafka-consumer-engineer` | `app/consumers`, `app/scoring`, `app/db` | O | 메인 세션과 같음 |
+| `test-engineer` | `tests/` 작성·실행, 실패 원인 보고 | `tests/`만 | sonnet |
+| `contract-reviewer` | contracts.md·Confluence 대조 리뷰 | X | sonnet |
+
+- 서브에이전트는 이 대화를 보지 못하고, 매번 빈 컨텍스트에서 시작한다. 위임 프롬프트에 필요한 것을 모두 적되, 이미 확인한 사실(파일:심볼, 결정)을 넘겨 같은 탐색을 반복하지 않게 한다.
+- 쓰기 에이전트를 동시에 돌릴 때는 담당 디렉터리가 겹치지 않게 나눈다. 겹치면 순서대로 실행한다. 공유 파일(`app/core/*`, `app/main.py`, `pyproject.toml`)은 메인 세션 또는 한 에이전트만 고친다.
+- 서브에이전트는 진행 출력·보고를 한국어로 한다. (각 에이전트 정의의 "언어" 절)
 
 ## 1. 준비
 
