@@ -26,5 +26,6 @@
 | `REPORT_PENDING_WAIT_SECONDS` `REPORT_PENDING_POLL_SECONDS` | `60` `2` | 레이스 가드 대기 최대 시간·확인 간격 |
 | `KAFKA_MESSAGE_BUDGET_SECONDS` | `480` | 메시지당 처리 예산. 넘으면 재시도 없이 DLQ (분석 타임아웃 10분 안) |
 | `LLM_BACKGROUND_CONCURRENCY` | `1` | 채점·리포트 LLM 동시 호출 수 (프로세스당) |
-| `LLM_BACKGROUND_DELAY_SECONDS` `LLM_BACKGROUND_QUIET_SECONDS` | `10` `5` | 꼬리질문 우선: 백그라운드 호출 시작 지연(답변 제출 뒤 다음 질문 요청을 기다림), 마지막 꼬리질문 뒤 대기 |
+| `LLM_BACKGROUND_DELAY_SECONDS` `LLM_BACKGROUND_QUIET_SECONDS` | `3` `5` | 꼬리질문 우선: 리포트·리포트 워커 직접 채점의 시작 지연(다른 세션 꼬리질문 보호용 최소 지연), 마지막 꼬리질문 뒤 대기(모든 백그라운드 호출) |
+| `LLM_BACKGROUND_SESSION_WAIT_SECONDS` | `30` | 꼬리질문 우선: answer.submitted 채점이 그 세션의 다음 질문 응답(`/questions/next`) 또는 면접 종료를 기다리는 상한. 이 경로는 delay 미적용. `LLM_PROVIDER=fake`면 0 |
 | `LOG_LEVEL` | `INFO` | |
