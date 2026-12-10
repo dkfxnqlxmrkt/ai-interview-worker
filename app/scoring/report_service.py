@@ -1,0 +1,362 @@
+"""interview.completed 처리: 레이스 가드 → 종합 리포트 저장 + 세션 COMPLETED
+(Consumer Group `ai-report-generator`).
+
+흐름 (contracts.md 2장 정합성 정책 3, Consumer별 처리):
+1. processed_events에 있으면: 세션 COMPLETED + 리포트 있음 → REPUBLISH(발행만 다시),
+   아니면 DUPLICATE
+2. 세션 없음·IN_PROGRESS → InvalidEventError(재시도 없이 DLQ)
+3. 리포트가 이미 있으면(재발행 이벤트) 생성을 건너뛴다.
+   - 세션도 이미 COMPLETED(다른 이벤트가 리포트를 만들고 알렸다): processed 기록 후 SKIPPED,
+     발행하지 않는다(중복 알림 억제). 기록이 0행이면(같은 이벤트를 다른 인스턴스가 먼저 커밋)
+     REPUBLISH처럼 발행한다.
+   - 세션이 ANALYZING·FAILED: 7로(전환·발행만)
+4. 레이스 가드: PENDING·ANALYZING 문항을 최대 report_pending_wait_seconds 기다린 뒤,
+   남은 PENDING·ANALYZING·FAILED 문항을 직접 채점(claim → LLM → 조건부 저장)
+5. SKIPPED가 아닌데 COMPLETED가 아닌 문항이 남으면 ReportNotReadyError(재시도) — 리포트에서
+   문항이 빠지지 않게 한다. 모두 COMPLETED면 리포트 요청 구성, total_score = 문항 점수 평균
+6. LLM 리포트 생성 — 트랜잭션 밖
+7. 한 트랜잭션: processed_events INSERT → 리포트 INSERT(있으면 기존 행) → 세션 COMPLETED
+8. 발행 정보를 돌려준다. 발행·오프셋 커밋은 Consumer가 DB 커밋 후에 한다.
+
+LLM 호출과 대기는 모두 트랜잭션 밖이라 트랜잭션은 문장 몇 개로 짧다(statement_timeout 안).
+
+DLQ 훅(`on_dead_letter`, 결정은 policy.dead_letter_action):
+- ANALYZING → FAILED로 바꿨거나 이미 FAILED → report.generated(FAILED)
+- 세션 COMPLETED + 리포트 있음 → report.generated(COMPLETED) — 커밋 후 발행만 실패해 DLQ로
+  간 경우 알림이 빠지지 않게 한다. eventId가 (원본 eventId, status)로 결정적이라
+  중복은 Core API가 거른다.
+- 세션 없음·IN_PROGRESS → 발행하지 않는다
+"""
+
+import asyncio
+import logging
+import time
+from uuid import UUID
+
+from app.consumers.events import (
+    InterviewCompletedPayload,
+    InvalidEventError,
+    ReportGeneratedPayload,
+    ReportStatus,
+)
+from app.db.interview_repository import (
+    NewReport,
+    PgInterviewRepository,
+    QaLogRow,
+    ReportRow,
+    SessionRow,
+)
+from app.llm.base import LLMAdapter
+from app.scoring.answer_service import to_analysis_values
+from app.scoring.policy import (
+    AnalysisStatus,
+    DeadLetterAction,
+    ReportNotReadyError,
+    SessionStateConflictError,
+    SessionStatus,
+    already_reported,
+    build_evaluation_request,
+    build_report_request,
+    compute_total_score,
+    dead_letter_action,
+    direct_scoring_targets,
+    needs_republish,
+    score_as_float,
+    scored_items,
+    unscored_active_items,
+    validate_report_session,
+)
+from app.scoring.race_guard import Clock, Sleep, wait_for_pending
+from app.scoring.results import Outcome, ReportProcessingResult
+
+logger = logging.getLogger(__name__)
+
+DEFAULT_REPORT_CONSUMER_GROUP = "ai-report-generator"
+
+
+def completed_publication(
+    user_id: int, session_id: int, report: ReportRow
+) -> ReportGeneratedPayload:
+    return ReportGeneratedPayload(
+        session_id=session_id,
+        user_id=user_id,
+        report_id=report.idx,
+        total_score=score_as_float(report.total_score),
+        status=ReportStatus.COMPLETED,
+    )
+
+
+def failed_publication(user_id: int, session_id: int) -> ReportGeneratedPayload:
+    return ReportGeneratedPayload(
+        session_id=session_id,
+        user_id=user_id,
+        report_id=None,
+        total_score=None,
+        status=ReportStatus.FAILED,
+    )
+
+
+class ReportService:
+    def __init__(
+        self,
+        repository: PgInterviewRepository,
+        llm: LLMAdapter,
+        *,
+        consumer_group: str = DEFAULT_REPORT_CONSUMER_GROUP,
+        pending_wait_seconds: float = 60.0,
+        pending_poll_seconds: float = 2.0,
+        clock: Clock = time.monotonic,
+        sleep: Sleep = asyncio.sleep,
+    ) -> None:
+        self._repo = repository
+        self._llm = llm
+        self._group = consumer_group
+        self._wait_seconds = pending_wait_seconds
+        self._poll_seconds = pending_poll_seconds
+        self._clock = clock
+        self._sleep = sleep
+
+    async def process(
+        self, event_id: UUID, payload: InterviewCompletedPayload
+    ) -> ReportProcessingResult:
+        session_id = payload.session_id
+        log_extra = {"sessionId": session_id, "eventId": str(event_id)}
+
+        # 1. 멱등성
+        if await self._repo.is_processed(event_id, self._group):
+            return await self._already_processed(payload, log_extra)
+
+        # 2. 세션
+        session = await self._repo.get_session(session_id)
+        if session is None:
+            raise InvalidEventError(f"sessionId {session_id} 세션이 없다")
+        validate_report_session(session.status)
+
+        # 3. 재발행 이벤트: 리포트가 있으면 생성 생략
+        new_report: NewReport | None = None
+        existing = await self._repo.get_report(session_id)
+        if existing is not None and already_reported(session.status, has_report=True):
+            return await self._skip_already_reported(event_id, payload, existing, log_extra)
+        if existing is None:
+            new_report = await self._build_report(session, payload, log_extra)
+        else:
+            logger.info("report already exists, completing only", extra=log_extra)
+
+        # 7. 저장 + 상태 전환
+        report = await self._save(event_id, session_id, new_report, existing, log_extra)
+
+        # 8. 발행 정보
+        publication = completed_publication(payload.user_id, session_id, report)
+        logger.info(
+            "report saved",
+            extra={**log_extra, "reportId": report.idx, "totalScore": publication.total_score},
+        )
+        return ReportProcessingResult(Outcome.PROCESSED, session_id, publication)
+
+    async def _already_processed(
+        self, payload: InterviewCompletedPayload, log_extra: dict
+    ) -> ReportProcessingResult:
+        session = await self._repo.get_session(payload.session_id)
+        report = await self._repo.get_report(payload.session_id)
+        if session is not None and report is not None and needs_republish(session.status, True):
+            logger.info("report.generated republish", extra=log_extra)
+            publication = completed_publication(payload.user_id, payload.session_id, report)
+            return ReportProcessingResult(Outcome.REPUBLISH, payload.session_id, publication)
+        logger.info("interview.completed duplicate, skipped", extra=log_extra)
+        return ReportProcessingResult(Outcome.DUPLICATE, payload.session_id)
+
+    async def _skip_already_reported(
+        self,
+        event_id: UUID,
+        payload: InterviewCompletedPayload,
+        report: ReportRow,
+        log_extra: dict,
+    ) -> ReportProcessingResult:
+        """처음 받은 이벤트인데 세션이 이미 COMPLETED이고 리포트가 있다.
+        processed만 기록하고 발행하지 않는다."""
+        async with self._repo.transaction() as conn:
+            first = await self._repo.mark_processed(conn, event_id, self._group)
+        if first:
+            logger.info(
+                "report already generated and notified, skipped",
+                extra={**log_extra, "reportId": report.idx},
+            )
+            return ReportProcessingResult(Outcome.SKIPPED, payload.session_id)
+        # 같은 이벤트를 다른 인스턴스가 먼저 커밋했다. 그쪽이 발행 전에 멈췄을 수 있으므로
+        # processed가 있는 재전달(REPUBLISH)과 같이 발행한다.
+        logger.info("report.generated republish (processed concurrently)", extra=log_extra)
+        publication = completed_publication(payload.user_id, payload.session_id, report)
+        return ReportProcessingResult(Outcome.REPUBLISH, payload.session_id, publication)
+
+    async def _build_report(
+        self, session: SessionRow, payload: InterviewCompletedPayload, log_extra: dict
+    ) -> NewReport:
+        # 4. 레이스 가드
+        items = await wait_for_pending(
+            lambda: self._repo.list_session_qa_logs(session.idx),
+            wait_seconds=self._wait_seconds,
+            poll_seconds=self._poll_seconds,
+            clock=self._clock,
+            sleep=self._sleep,
+        )
+        targets = direct_scoring_targets(items)
+        if targets:
+            logger.info(
+                "scoring remaining answers directly",
+                extra={**log_extra, "qaLogIds": [item.idx for item in targets]},
+            )
+            for item in targets:
+                await self._score_directly(item, log_extra)
+            items = await self._repo.list_session_qa_logs(session.idx)
+
+        # 5. 리포트 입력 — 채점 안 된 문항이 남으면 만들지 않고 재시도한다
+        missing = unscored_active_items(items)
+        if missing:
+            logger.warning(
+                "some answers are not scored yet, report postponed",
+                extra={**log_extra, "qaLogIds": [item.idx for item in missing]},
+            )
+            raise ReportNotReadyError(f"session {session.idx}: {len(missing)} answers not scored")
+        scored = scored_items(items)
+        if len(scored) != payload.total_questions:
+            logger.info(
+                "scored count differs from totalQuestions",
+                extra={
+                    **log_extra,
+                    "scoredCount": len(scored),
+                    "totalQuestions": payload.total_questions,
+                },
+            )
+        request = build_report_request(session.occupation, session.experience, scored)
+        total_score = compute_total_score([item.score for item in scored])
+
+        # 6. LLM — 트랜잭션 밖
+        logger.info(
+            "report generation started", extra={**log_extra, "itemCount": len(request.items)}
+        )
+        result = await self._llm.generate_report(request)
+        return NewReport(
+            session_idx=session.idx,
+            total_score=total_score,
+            category_scores=result.category_scores.model_dump(),
+            overall_feedback=result.overall_feedback,
+            strengths=list(result.strengths),
+            weaknesses=list(result.weaknesses),
+        )
+
+    async def _score_directly(self, item: QaLogRow, log_extra: dict) -> None:
+        """리포트 워커의 문항 직접 채점. answer.submitted 이벤트 id를 모르므로
+        processed_events는 쓰지 않는다. 이중 채점은 claim(ANALYZING 전환)·조건부 저장으로 막는다.
+
+        저장이 0행이면 상태를 다시 읽어 COMPLETED가 아니면 ReportNotReadyError — 인수 중
+        answer DLQ 훅이 FAILED로 바꾼 경우 등. 재시도에서 FAILED 문항을 다시 직접 채점한다.
+        """
+        if not await self._repo.claim_for_analysis(item.idx):
+            return  # 조회 후 다른 쪽이 COMPLETED로 끝냈다(아니면 5단계 확인에서 걸린다)
+        row = await self._repo.get_qa_log_for_scoring(item.idx)
+        if row is None:  # 세션 삭제(CASCADE)
+            return
+        try:
+            evaluation = await self._llm.evaluate_answer(build_evaluation_request(row))
+            values = to_analysis_values(evaluation)
+            async with self._repo.transaction() as conn:
+                saved = await self._repo.save_analysis(conn, item.idx, values)
+        except Exception as exc:
+            # LLM·DB 어느 쪽이든 실패하면 claim한 문항을 FAILED로 돌려놓는다.
+            # ANALYZING으로 남기면 재시도 때 레이스 가드가 아무도 처리하지 않는 이 문항을
+            # 다시 기다려(최대 60s) 처리 예산을 소모한다. FAILED면 재시도에서 바로 직접 채점한다.
+            # mark_analysis_failed는 PENDING·ANALYZING만 바꾸므로
+            # 실제로 저장된 행은 건드리지 않는다.
+            # 취소(CancelledError)는 Exception이 아니라 여기서 잡지 않는다.
+            try:
+                await self._repo.mark_analysis_failed(item.idx, item.session_idx)
+            except Exception:
+                logger.warning(
+                    "failed to mark analysis failed after direct scoring error",
+                    extra={**log_extra, "qaLogId": item.idx, "errorType": type(exc).__name__},
+                )
+            raise
+        if saved:
+            logger.info("answer scored by report worker", extra={**log_extra, "qaLogId": item.idx})
+            return
+        current = await self._repo.get_qa_log_for_scoring(item.idx)
+        status = current.analysis_status if current is not None else None
+        if status == AnalysisStatus.COMPLETED:
+            logger.info("answer saved by another worker", extra={**log_extra, "qaLogId": item.idx})
+            return
+        logger.warning(
+            "answer analysis not saved by report worker",
+            extra={**log_extra, "qaLogId": item.idx, "analysisStatus": status},
+        )
+        raise ReportNotReadyError(f"qaLog {item.idx} is {status} after direct scoring")
+
+    async def _save(
+        self,
+        event_id: UUID,
+        session_id: int,
+        new_report: NewReport | None,
+        existing: ReportRow | None,
+        log_extra: dict,
+    ) -> ReportRow:
+        async with self._repo.transaction() as conn:
+            first = await self._repo.mark_processed(conn, event_id, self._group)
+            if not first:
+                # 같은 이벤트를 다른 인스턴스가 먼저 커밋했다. 아래는 모두 멱등적이라
+                # (리포트는 기존 행, 세션은 이미 COMPLETED) 그대로 진행해 발행 정보를 만든다.
+                logger.info("interview.completed processed concurrently", extra=log_extra)
+            if new_report is not None:
+                inserted = await self._repo.insert_report(conn, new_report)
+                report = ReportRow(idx=inserted.idx, total_score=inserted.total_score)
+            else:
+                assert existing is not None
+                report = existing
+            if not await self._repo.complete_session(conn, session_id):
+                current = await self._repo.get_session_in(conn, session_id)
+                if current is None or current.status != SessionStatus.COMPLETED:
+                    # 롤백하고 재시도한다 (예: 세션 삭제, 예상 밖 상태)
+                    raise SessionStateConflictError(
+                        f"session {session_id} cannot be completed from "
+                        f"{current.status if current else 'missing'}"
+                    )
+        return report
+
+    async def on_dead_letter(
+        self, payload: InterviewCompletedPayload
+    ) -> ReportGeneratedPayload | None:
+        """DLQ 적재 시 호출. 발행할 report.generated 정보(없으면 None)를 돌려준다.
+
+        세션 ANALYZING → FAILED를 먼저 시도하고, 바뀌지 않았으면 현재 상태로 정한다
+        (policy.dead_letter_action). 멱등적이라 훅 재시도에 안전하다.
+        """
+        session_id = payload.session_id
+        log_extra = {"sessionId": session_id}
+        failed_now = await self._repo.fail_session(session_id)
+        session = None if failed_now else await self._repo.get_session(session_id)
+        report = None
+        if session is not None and session.status == SessionStatus.COMPLETED:
+            report = await self._repo.get_report(session_id)
+        action = dead_letter_action(
+            session.status if session is not None else None,
+            failed_now=failed_now,
+            has_report=report is not None,
+        )
+        logger.info(
+            "interview.completed dead letter handled",
+            extra={
+                **log_extra,
+                "action": action.value,
+                "sessionStatus": "FAILED" if failed_now else (session.status if session else None),
+            },
+        )
+        match action:
+            case DeadLetterAction.PUBLISH_FAILED:
+                return failed_publication(payload.user_id, session_id)
+            case DeadLetterAction.PUBLISH_COMPLETED:
+                assert report is not None
+                return completed_publication(payload.user_id, session_id, report)
+            case DeadLetterAction.RETRY:
+                raise SessionStateConflictError(
+                    f"session {session_id} is still ANALYZING after fail attempt"
+                )
+            case _:
+                return None

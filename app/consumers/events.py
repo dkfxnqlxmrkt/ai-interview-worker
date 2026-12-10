@@ -1,0 +1,143 @@
+"""Kafka 이벤트 본문 스키마 (contracts.md 2장, 3-3 문서 2장).
+
+- 본문은 공통 봉투 {eventId, traceId, eventType, occurredAt, payload}이고 필드는 camelCase다.
+- 계약과 다른 메시지(JSON 오류, 필수 필드 누락, eventType 불일치)는 InvalidEventError로 바꾼다.
+  재시도해도 성공할 수 없으므로 Consumer는 재시도 없이 바로 DLQ로 보낸다.
+"""
+
+import json
+import uuid
+from datetime import datetime, timedelta, timezone
+from enum import StrEnum
+
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_serializer
+from pydantic.alias_generators import to_camel
+
+from app.core.enums import Experience, Occupation
+
+KST = timezone(timedelta(hours=9))
+
+TOPIC_ANSWER_SUBMITTED = "answer.submitted"
+TOPIC_INTERVIEW_COMPLETED = "interview.completed"
+TOPIC_REPORT_GENERATED = "report.generated"
+DLQ_SUFFIX = ".dlq"
+
+HEADER_TRACE_ID = "X-Trace-Id"
+HEADER_EVENT_ID = "X-Event-Id"
+HEADER_RETRY_COUNT = "X-Retry-Count"
+
+# report.generated의 eventId를 원본 이벤트에서 결정적으로 만들기 위한 네임스페이스.
+# 같은 원본 이벤트를 다시 처리해 재발행해도 eventId가 같으므로
+# Core API의 processed_events가 중복을 막는다.
+REPORT_EVENT_NAMESPACE = uuid.UUID("6f1c2a3e-8a8f-4b55-9a3e-2b7d4c1e0a90")
+
+
+class InvalidEventError(Exception):
+    """계약과 다른 메시지. 재시도 없이 DLQ로 보낸다. (메시지에 본문 원문을 넣지 않는다)"""
+
+
+class _CamelModel(BaseModel):
+    model_config = ConfigDict(alias_generator=to_camel, populate_by_name=True, extra="ignore")
+
+
+class EventType(StrEnum):
+    ANSWER_SUBMITTED = "ANSWER_SUBMITTED"
+    INTERVIEW_COMPLETED = "INTERVIEW_COMPLETED"
+    REPORT_GENERATED = "REPORT_GENERATED"
+
+
+class AnswerSubmittedPayload(_CamelModel):
+    session_id: int
+    user_id: int
+    qa_log_id: int
+    step: int
+    occupation: Occupation
+    experience: Experience
+    question_text: str
+    answer_text: str  # 빈 문자열은 무응답 (채점 대상)
+
+
+class InterviewCompletedPayload(_CamelModel):
+    session_id: int
+    user_id: int
+    occupation: Occupation
+    experience: Experience
+    total_questions: int = Field(ge=0)  # SKIPPED 제외 문항 수
+
+
+class ReportStatus(StrEnum):
+    COMPLETED = "COMPLETED"
+    FAILED = "FAILED"
+
+
+class ReportGeneratedPayload(_CamelModel):
+    """FAILED이면 report_id·total_score는 None (JSON null로 직렬화된다)."""
+
+    session_id: int
+    user_id: int
+    report_id: int | None
+    total_score: float | None
+    status: ReportStatus
+
+
+class EventEnvelope[P: BaseModel](_CamelModel):
+    event_id: uuid.UUID
+    trace_id: str
+    event_type: EventType
+    occurred_at: datetime
+    payload: P
+
+    @field_serializer("occurred_at")
+    def _serialize_occurred_at(self, value: datetime) -> str:
+        # 오프셋 포함 ISO-8601, 밀리초 (예: 2026-12-03T11:40:08.123+09:00)
+        return value.isoformat(timespec="milliseconds")
+
+
+def parse_envelope[P: BaseModel](
+    raw: bytes | str | None, payload_type: type[P], expected: EventType
+) -> EventEnvelope[P]:
+    """Kafka 메시지 값을 봉투로 검증한다.
+
+    실패하면 InvalidEventError (원문은 메시지에 넣지 않는다).
+    """
+    if raw is None:
+        raise InvalidEventError("메시지 값이 비어 있다")
+    try:
+        data = json.loads(raw)
+    except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+        raise InvalidEventError(f"JSON이 아니다: {type(exc).__name__}") from None
+    try:
+        envelope = EventEnvelope[payload_type].model_validate(data)
+    except ValidationError as exc:
+        fields = ", ".join(
+            f"{'.'.join(str(p) for p in e['loc'])}:{e['type']}"
+            for e in exc.errors(include_input=False)
+        )
+        raise InvalidEventError(f"계약 위반: {fields}") from None
+    if envelope.event_type != expected:
+        raise InvalidEventError(f"eventType 불일치: {envelope.event_type} != {expected}")
+    return envelope
+
+
+def build_report_generated(
+    *,
+    source_event_id: uuid.UUID,
+    trace_id: str,
+    payload: ReportGeneratedPayload,
+    now: datetime | None = None,
+) -> EventEnvelope[ReportGeneratedPayload]:
+    """report.generated 봉투. eventId는 (원본 eventId, status)로 결정적으로 만든다."""
+    event_id = uuid.uuid5(REPORT_EVENT_NAMESPACE, f"{source_event_id}:{payload.status.value}")
+    occurred_at = (now or datetime.now(KST)).astimezone(KST)
+    return EventEnvelope[ReportGeneratedPayload](
+        event_id=event_id,
+        trace_id=trace_id,
+        event_type=EventType.REPORT_GENERATED,
+        occurred_at=occurred_at,
+        payload=payload,
+    )
+
+
+def dump_envelope[P: BaseModel](envelope: EventEnvelope[P]) -> bytes:
+    """camelCase JSON(UTF-8). occurredAt은 오프셋 포함 ISO-8601, null 필드도 키를 유지한다."""
+    return envelope.model_dump_json(by_alias=True).encode("utf-8")

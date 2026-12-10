@@ -1,9 +1,14 @@
 """FastAPI 앱. `uvicorn app.main:app`.
 
 - 로깅은 create_app 시점에 설정한다(uvicorn이 자체 log_config를 먼저 적용하므로).
-- lifespan: DB 풀 → 임베딩 모델(로드·워밍업) → 저장소 → LLM Adapter(생성·워밍업) → QuestionService.
+- lifespan: DB 풀 → 임베딩 모델(로드·워밍업) → 저장소 → LLM Adapter(생성·우선순위 게이트·워밍업)
+  → QuestionService. 게이트로 감싼 같은 LLM 인스턴스를 QuestionService와 Kafka 런타임이 공유한다.
   LLM 워밍업 실패는 기동을 막지 않는다(WARNING 로그). `LLM_PROVIDER=fake`면 워밍업하지 않는다.
   모델은 여기서 한 번만 로드한다. 종료 시 LLM Adapter·풀을 닫는다.
+- `KAFKA_CONSUMERS_ENABLED=true`면 마지막에 Kafka 런타임(Producer → Consumer 2개)을 백그라운드로
+  띄운다. 기다리지 않으므로 Kafka 장애가 기동·질문 API를 막지 않는다(런타임이 백오프로 재연결).
+  종료 시 가장 먼저 정지한다(Consumer 처리 취소·오프셋 미커밋 → Producer 정지).
+  그 뒤 LLM·풀을 닫는다.
 - 미들웨어 순서(바깥→안): TraceIdMiddleware → UnhandledErrorMiddleware → 라우터.
 """
 
@@ -17,11 +22,12 @@ from fastapi import FastAPI
 
 from app.api.errors import UnhandledErrorMiddleware, register_exception_handlers
 from app.api.questions import router as questions_router
+from app.consumers.runtime import build_kafka_runtime
 from app.core.config import get_settings
 from app.core.logging import configure_logging
 from app.core.trace import TraceIdMiddleware
 from app.db.pool import create_pool
-from app.llm.factory import create_llm_adapter, warm_up_llm_adapter
+from app.llm.factory import create_llm_adapter, warm_up_llm_adapter, wrap_with_priority
 from app.questions.service import QuestionService
 from app.rag.embedder import SentenceTransformerEmbedder
 from app.rag.repository import PgKnowledgeRepository
@@ -64,7 +70,8 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
 
         repository = PgKnowledgeRepository(pool)
 
-        llm = create_llm_adapter(settings)
+        # 꼬리질문 우선 게이트. 같은 인스턴스를 질문 서비스와 Kafka 런타임에 함께 넘긴다
+        llm = wrap_with_priority(create_llm_adapter(settings), settings)
         stack.push_async_callback(llm.aclose)
         logger.info("lifespan llm adapter created", extra={"llmProvider": settings.llm_provider})
         await warm_up_llm_adapter(llm)
@@ -75,6 +82,19 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
             llm,
             candidate_limit=settings.rag_candidate_limit,
         )
+
+        if settings.kafka_consumers_enabled:
+            kafka_runtime = build_kafka_runtime(settings, pool, llm)
+            # ExitStack은 역순으로 닫으므로 LLM·풀보다 먼저 정지한다
+            stack.push_async_callback(kafka_runtime.stop)
+            await kafka_runtime.start()
+            logger.info(
+                "lifespan kafka runtime started",
+                extra={"kafkaBootstrapServers": settings.kafka_bootstrap_servers},
+            )
+        else:
+            logger.info("lifespan kafka consumers disabled")
+
         logger.info("lifespan startup complete", extra={"elapsedMs": _elapsed_ms(total_started)})
 
         yield
