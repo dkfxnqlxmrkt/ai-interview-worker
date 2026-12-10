@@ -12,8 +12,10 @@
    - 세션이 ANALYZING·FAILED: 7로(전환·발행만)
 4. 레이스 가드: PENDING·ANALYZING 문항을 최대 report_pending_wait_seconds 기다린 뒤,
    남은 PENDING·ANALYZING·FAILED 문항을 직접 채점(claim → LLM → 조건부 저장)
+   (직접 채점도 answer.submitted와 같은 변환으로 답변 의도·감정 태그를 저장한다)
 5. SKIPPED가 아닌데 COMPLETED가 아닌 문항이 남으면 ReportNotReadyError(재시도) — 리포트에서
-   문항이 빠지지 않게 한다. 모두 COMPLETED면 리포트 요청 구성, total_score = 문항 점수 평균
+   문항이 빠지지 않게 한다. 모두 COMPLETED면 리포트 요청 구성(저장된 태그의 의도·감정 분포
+   집계 포함), total_score = 문항 점수 평균
 6. LLM 리포트 생성 — 트랜잭션 밖
 7. 한 트랜잭션: processed_events INSERT → 리포트 INSERT(있으면 기존 행) → 세션 COMPLETED
 8. 발행 정보를 돌려준다. 발행·오프셋 커밋은 Consumer가 DB 커밋 후에 한다.
@@ -47,7 +49,7 @@ from app.db.interview_repository import (
     SessionRow,
 )
 from app.llm.base import LLMAdapter
-from app.scoring.answer_service import to_analysis_values
+from app.scoring.answer_service import tag_counts, to_analysis_values
 from app.scoring.policy import (
     AnalysisStatus,
     DeadLetterAction,
@@ -257,8 +259,9 @@ class ReportService:
         if row is None:  # 세션 삭제(CASCADE)
             return
         try:
-            evaluation = await self._llm.evaluate_answer(build_evaluation_request(row))
-            values = to_analysis_values(evaluation)
+            request = build_evaluation_request(row)
+            evaluation = await self._llm.evaluate_answer(request)
+            values = to_analysis_values(evaluation, request)
             async with self._repo.transaction() as conn:
                 saved = await self._repo.save_analysis(conn, item.idx, values)
         except Exception as exc:
@@ -277,7 +280,10 @@ class ReportService:
                 )
             raise
         if saved:
-            logger.info("answer scored by report worker", extra={**log_extra, "qaLogId": item.idx})
+            logger.info(
+                "answer scored by report worker",
+                extra={**log_extra, "qaLogId": item.idx, **tag_counts(values)},
+            )
             return
         current = await self._repo.get_qa_log_for_scoring(item.idx)
         status = current.analysis_status if current is not None else None

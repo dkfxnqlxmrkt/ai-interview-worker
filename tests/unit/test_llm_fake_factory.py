@@ -48,6 +48,14 @@ async def test_fake_evaluation_scores_empty_answer_low():
     answered = await fake.evaluate_answer(_evaluation("환불 절차를 안내했습니다."))
     assert empty.score == 0
     assert 0 < answered.score <= 100
+    # AIS-46: 문장 목록이 있으면 1번 문장을 background·neutral로 태깅, 없으면 태그 없음
+    assert (empty.intents, empty.emotions) == ([], [])
+    request = _evaluation("환불 절차를 안내했습니다.").model_copy(
+        update={"answer_sentences": ["환불 절차를 안내했습니다."]}
+    )
+    tagged = await fake.evaluate_answer(request)
+    assert [(t.sentence, t.category) for t in tagged.intents] == [(1, "background")]
+    assert [(t.sentence, t.category) for t in tagged.emotions] == [(1, "neutral")]
 
 
 async def test_fake_fail_next_raises_in_order_then_recovers():

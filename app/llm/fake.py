@@ -6,8 +6,12 @@ from app.llm.base import (
     AnswerEvaluation,
     AnswerEvaluationRequest,
     CategoryScores,
+    EmotionCategory,
+    EmotionTag,
     FollowUpQuestion,
     FollowUpRequest,
+    IntentCategory,
+    IntentTag,
     LLMError,
     ReportRequest,
     ReportResult,
@@ -21,6 +25,8 @@ class FakeLLMAdapter:
 
     - 꼬리질문: 본질문 앞부분을 넣은 고정 문장.
     - 채점: 무응답은 0점, 그 외에는 답변 길이에 비례한 점수(최대 90).
+      태그는 답변 문장 목록이 있으면 1번 문장을 intent background·emotion neutral로 하나씩,
+      없으면(무응답) [].
     - 종합 리포트: 범주 점수는 문항 점수 평균(소수 첫째 자리 반올림)에 범주별 고정 오프셋
       (expertise 0, logic -5, communication +5, attitude +10)을 더해 0~100으로 자른 값.
       강점은 최고점 문항, 약점은 최저점 문항의 step으로 만든다.
@@ -66,10 +72,17 @@ class FakeLLMAdapter:
                 summary="답변하지 않음",
             )
         score = min(90, 30 + len(answer) // 10)
+        has_sentences = bool(request.answer_sentences)
         return AnswerEvaluation(
             score=score,
             feedback="질문에 맞춰 답변했습니다. 구체적인 사례와 결과를 덧붙이면 더 좋습니다.",
             summary=f"{len(answer)}자 분량의 답변",
+            intents=(
+                [IntentTag(sentence=1, category=IntentCategory.BACKGROUND)] if has_sentences else []
+            ),
+            emotions=(
+                [EmotionTag(sentence=1, category=EmotionCategory.NEUTRAL)] if has_sentences else []
+            ),
         )
 
     async def generate_report(self, request: ReportRequest) -> ReportResult:

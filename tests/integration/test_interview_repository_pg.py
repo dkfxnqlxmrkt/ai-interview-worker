@@ -268,6 +268,31 @@ async def test_claim_save_and_fail_are_conditional(repo, postgres):
     assert qa_state(postgres.conninfo, qa[4])[0] == "FAILED"
 
 
+async def test_save_analysis_stores_answer_tags(repo, postgres):
+    """AIS-46: 답변 의도·감정 태그를 JSONB로 저장하고 세션 문항 조회에서 읽는다."""
+    _, session_idx, qa = seed_session(postgres.conninfo, ["PENDING", "PENDING"])
+    intents = [{"text": "협업 경험", "expression": "", "category": "personality"}]
+    emotions = [{"text": "협업 경험", "expression": "", "category": "neutral"}]
+    tagged = AnalysisValues(
+        score=Decimal("70"),
+        ai_feedback="fb",
+        answer_summary="sm",
+        answer_intents=intents,
+        answer_emotions=emotions,
+    )
+    untagged = AnalysisValues(score=Decimal("60"), ai_feedback="fb", answer_summary="sm")
+    assert await repo.claim_for_analysis(qa[0])
+    assert await repo.claim_for_analysis(qa[1])
+    async with repo.transaction() as conn:
+        assert await repo.save_analysis(conn, qa[0], tagged)
+        assert await repo.save_analysis(conn, qa[1], untagged)
+    rows = {row.idx: row for row in await repo.list_session_qa_logs(session_idx)}
+    assert rows[qa[0]].answer_intents == intents
+    assert rows[qa[0]].answer_emotions == emotions
+    assert rows[qa[1]].answer_intents == []
+    assert rows[qa[1]].answer_emotions == []
+
+
 async def test_get_qa_log_for_scoring_joins_knowledge_optionally(repo, postgres):
     [kidx] = insert_knowledge(
         postgres.conninfo,
@@ -277,6 +302,7 @@ async def test_get_qa_log_for_scoring_joins_knowledge_optionally(repo, postgres)
                 experience=Experience.NEW,
                 question_text="채점 조인 확인용 질문",
                 ideal_answer="모범 답안",
+                intent_category="personality",
                 embedding=unit_vector(700),
             )
         ],
@@ -286,11 +312,13 @@ async def test_get_qa_log_for_scoring_joins_knowledge_optionally(repo, postgres)
     )
     with_knowledge = await repo.get_qa_log_for_scoring(qa[0])
     assert with_knowledge.ideal_answer == "모범 답안"
+    assert with_knowledge.intent_category == "personality"
     assert with_knowledge.session_idx == session_idx
     assert (with_knowledge.occupation, with_knowledge.experience) == ("ICT", "NEW")
     assert with_knowledge.question_text == "DB 질문 1"
     assert (await repo.get_qa_log_for_scoring(qa[1])).ideal_answer is None  # 없는 지식 idx
     assert (await repo.get_qa_log_for_scoring(qa[2])).ideal_answer is None  # NULL
+    assert (await repo.get_qa_log_for_scoring(qa[2])).intent_category is None
     assert await repo.get_qa_log_for_scoring(10**12) is None
     with psycopg.connect(postgres.conninfo, autocommit=True) as conn:
         conn.execute("DELETE FROM interview_knowledge WHERE idx = %s", (kidx,))

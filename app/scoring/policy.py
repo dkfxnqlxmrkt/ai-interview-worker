@@ -3,17 +3,27 @@
 - 문항·세션 상태별 처리 분기
 - 레이스 가드: 기다릴 문항, 리포트 워커가 직접 채점할 문항 선택
 - 점수 반올림(DECIMAL(5,2)), total_score(문항 점수 평균) 계산
+- 답변 태그(의도·감정): 답변 문장 분리, LLM 문장 번호 → 원문 문장 저장 형식 변환, 리포트용 분포 집계
 - LLM 요청 구성 (질문·답변은 DB 값, 답변은 길이 제한)
 """
 
+import re
+from collections import Counter
 from collections.abc import Iterable, Sequence
 from decimal import ROUND_HALF_UP, Decimal
 from enum import StrEnum
+from typing import Any
 
 from app.consumers.events import InvalidEventError
 from app.core.enums import Experience, Occupation, QuestionType
 from app.db.interview_repository import QaLogForScoring, QaLogRow
-from app.llm.base import AnswerEvaluationRequest, ReportItem, ReportRequest
+from app.llm.base import (
+    AnswerEvaluationRequest,
+    EmotionCategory,
+    IntentCategory,
+    ReportItem,
+    ReportRequest,
+)
 from app.questions.policy import truncate_answer
 
 SCORE_QUANTUM = Decimal("0.01")
@@ -179,26 +189,142 @@ def compute_total_score(scores: Sequence[float | Decimal]) -> Decimal:
     return to_score_decimal(sum(values, Decimal(0)) / len(values))
 
 
+# --- 답변 태그 -----------------------------------------------------------------
+
+# 저장하는 태그 수 상한 (종류별)
+MAX_TAGS_PER_KIND = 10
+# 채점 프롬프트에 번호를 붙여 넣는 답변 문장 수 상한. 넘는 문장은 태그 대상이 아니다
+MAX_SENTENCES = 20
+
+_WHITESPACE = re.compile(r"\s+")
+# 줄바꿈, 또는 문장부호(. ? !) 뒤 공백에서 나눈다
+_SENTENCE_BREAK = re.compile(r"\n+|(?<=[.?!])\s+")
+
+
+def split_answer_sentences(answer_text: str) -> list[str]:
+    """답변을 태그 대상 문장 목록으로 나눈다.
+
+    줄바꿈 또는 `.`·`?`·`!` 뒤 공백에서 나누고, 각 문장의 연속 공백을 하나로 합쳐 strip한다.
+    빈 문장은 버리고 앞에서 MAX_SENTENCES개만 둔다. 구두점이 없으면 전체가 한 문장이다.
+    무응답(공백뿐)이면 빈 목록.
+    """
+    sentences = []
+    for part in _SENTENCE_BREAK.split(answer_text):
+        sentence = _WHITESPACE.sub(" ", part).strip()
+        if sentence:
+            sentences.append(sentence)
+            if len(sentences) >= MAX_SENTENCES:
+                break
+    return sentences
+
+
+def map_answer_tags(
+    tags: Iterable[Any], sentences: Sequence[str], allowed: Iterable[str]
+) -> list[dict[str, str]]:
+    """LLM 태그(문장 번호 + category)를 저장 형식 `[{"text", "expression": "", "category"}]`로.
+
+    tags 항목은 `sentence`·`category` 속성을 가진 객체(IntentTag·EmotionTag)다.
+    text는 sentences[번호 - 1] 원문 문장이다. 버리는 항목: 번호가 정수가 아니거나 1~문장 수
+    범위 밖, category가 allowed 밖, (번호, category)가 앞 항목과 같음.
+    남은 항목 중 앞에서 MAX_TAGS_PER_KIND개만 둔다. 문장이 없으면(무응답) 빈 목록.
+    """
+    if not sentences:
+        return []
+    allowed_values = {str(value) for value in allowed}
+    kept: list[dict[str, str]] = []
+    seen: set[tuple[int, str]] = set()
+    for tag in tags:
+        number = getattr(tag, "sentence", None)
+        category = getattr(tag, "category", None)
+        if isinstance(number, bool) or not isinstance(number, int) or category is None:
+            continue
+        category = str(category)
+        if not 1 <= number <= len(sentences) or category not in allowed_values:
+            continue
+        if (number, category) in seen:
+            continue
+        seen.add((number, category))
+        kept.append({"text": sentences[number - 1], "expression": "", "category": category})
+        if len(kept) >= MAX_TAGS_PER_KIND:
+            break
+    return kept
+
+
+def map_intent_tags(tags: Iterable[Any], sentences: Sequence[str]) -> list[dict[str, str]]:
+    return map_answer_tags(tags, sentences, IntentCategory)
+
+
+def map_emotion_tags(tags: Iterable[Any], sentences: Sequence[str]) -> list[dict[str, str]]:
+    return map_answer_tags(tags, sentences, EmotionCategory)
+
+
+def parse_intent_category(value: str | None) -> IntentCategory | None:
+    """interview_knowledge.intent_category → IntentCategory. NULL·허용 밖 값이면 None."""
+    if not value:
+        return None
+    try:
+        return IntentCategory(value.strip().lower())
+    except ValueError:
+        return None
+
+
+def _count_stored_tags[E: StrEnum](stored: Iterable[Any], categories: type[E]) -> dict[E, int]:
+    """저장된 태그 JSONB 값들(문항별 배열, NULL 가능)의 category별 개수. 모든 분류를 0부터 센다.
+
+    배열이 아니거나 항목이 객체가 아니거나 category가 허용 밖이면 세지 않는다.
+    """
+    counter: Counter[E] = Counter()
+    for value in stored:
+        if not isinstance(value, list):
+            continue
+        for item in value:
+            if not isinstance(item, dict):
+                continue
+            category = item.get("category")
+            if isinstance(category, str) and category in categories._value2member_map_:
+                counter[categories(category)] += 1
+    return {category: counter[category] for category in categories}
+
+
+def count_intents(items: Iterable[QaLogRow]) -> dict[IntentCategory, int]:
+    return _count_stored_tags((item.answer_intents for item in items), IntentCategory)
+
+
+def count_emotions(items: Iterable[QaLogRow]) -> dict[EmotionCategory, int]:
+    return _count_stored_tags((item.answer_emotions for item in items), EmotionCategory)
+
+
 # --- LLM 요청 구성 -----------------------------------------------------------
 
 
 def build_evaluation_request(row: QaLogForScoring) -> AnswerEvaluationRequest:
-    """채점 요청. 질문·답변은 DB 값(이벤트 본문 아님), 답변은 길이 제한, NULL 답변은 무응답."""
+    """채점 요청. 질문·답변은 DB 값(이벤트 본문 아님), 답변은 길이 제한, NULL 답변은 무응답.
+
+    태그용 문장 목록은 잘린 답변(LLM이 보는 답변)으로 만든다.
+    """
+    answer = truncate_answer(row.answer_text or "")
     return AnswerEvaluationRequest(
         occupation=Occupation(row.occupation),
         experience=Experience(row.experience),
         question_text=row.question_text,
-        answer_text=truncate_answer(row.answer_text or ""),
+        answer_text=answer,
         ideal_answer=row.ideal_answer,
+        intent_category=parse_intent_category(row.intent_category),
+        answer_sentences=split_answer_sentences(answer),
     )
 
 
 def build_report_request(
     occupation: str, experience: str, items: Sequence[QaLogRow]
 ) -> ReportRequest:
-    """리포트 요청. items는 scored_items() 결과여야 한다. 비면 ReportNotReadyError."""
+    """리포트 요청. items는 scored_items() 결과여야 한다. 비면 ReportNotReadyError.
+
+    문항들에 저장된 답변 태그를 분류별로 집계해 함께 넣는다(직접 채점한 문항 포함).
+    """
     if not items:
         raise ReportNotReadyError("채점 완료 문항이 없다")
+    intent_counts = count_intents(items)
+    emotion_counts = count_emotions(items)
     return ReportRequest(
         occupation=Occupation(occupation),
         experience=Experience(experience),
@@ -213,6 +339,9 @@ def build_report_request(
             )
             for item in items
         ],
+        # 태그가 하나도 없으면 빈 dict — 프롬프트에서 분포 절을 뺀다
+        intent_counts=intent_counts if any(intent_counts.values()) else {},
+        emotion_counts=emotion_counts if any(emotion_counts.values()) else {},
     )
 
 

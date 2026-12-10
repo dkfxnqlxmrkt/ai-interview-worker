@@ -160,6 +160,22 @@ Core API와 같은 PostgreSQL을 쓴다. **스키마는 backend Flyway가 원본
 
 Core API 소유(쓰지 않음): 세션 생성·`IN_PROGRESS → ANALYZING`·`finished_at`, 문항 질문 행(`question_*`, `knowledge_idx`), 답변(`answer_text`, `answer_word_count`, `answer_time_sec`), `SKIPPED` 처리, 분석 타임아웃 `FAILED`.
 
+### `answer_intents`·`answer_emotions` JSON 형식 (3-3 문서 6-6, AIS-46)
+
+AI Hub 라벨링 데이터의 `answer.intent`·`answer.emotion`과 같은 형식의 배열. 문항 채점 때 함께 저장하며, 태깅할 문장이 없으면 `[]`.
+
+```json
+[{"text": "답변 원문에서 그대로 자른 문장", "expression": "", "category": "personality"}]
+```
+
+- `text`: 답변 원문의 문장 그대로. Worker가 답변을 문장으로 나눠 번호를 붙이고, LLM은 번호와 category만 고른다(범위 밖 번호·허용 밖 category는 버림).
+- `expression`: 세부 코드는 정의 문서가 없어 항상 `""`.
+- `category` 허용 값
+  - intent: `technology`·`attitude`(실무·직무 면접), `background`·`personality`·`etc`(인성 면접)
+  - emotion: `positive`·`negative`·`neutral`
+- 활용: intent는 문항 피드백(지식 행 `intent_category`와 비교)과 종합 리포트 집계, emotion은 종합 리포트 집계에만 쓴다.
+- `question_emotions`·`question_intents`는 원천 데이터가 없어 쓰지 않는다(Core API 소유).
+
 ### 상태 전이
 
 ```text
