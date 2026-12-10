@@ -1,0 +1,30 @@
+# 환경변수
+
+앱 설정 키 목록. 원본은 `app/core/config.py`의 `Settings`다. 새 설정은 `Settings`와 이 표에 함께 추가한다.
+
+| 키 | 기본값 | 설명 |
+| --- | --- | --- |
+| `DB_HOST` `DB_PORT` `DB_NAME` `DB_USER` | `localhost` `5432` `ai_interview` `ai_interview` | data-pipeline과 같은 키 |
+| `DB_PASSWORD` | (필수) | 없으면 기동 시 설정 단계에서 실패 |
+| `EMBEDDING_MODEL_NAME` | `jhgan/ko-sroberta-multitask` | 지식 베이스 적재 모델과 같아야 한다 |
+| `LLM_PROVIDER` | `ollama` | `ollama` \| `fake` |
+| `OLLAMA_BASE_URL` | `http://localhost:11434` | |
+| `LLM_MODEL` | `qwen2.5:3b` | |
+| `LLM_TIMEOUT_SECONDS` | `8` | 꼬리질문(동기 API) LLM 타임아웃. Core API 응답 타임아웃(15초)보다 작아야 한다 (0 < x < 15) |
+| `LLM_EVALUATION_TIMEOUT_SECONDS` | `60` | 답변 채점(비동기) LLM 타임아웃 |
+| `LLM_KEEP_ALIVE` | `30m` | Ollama 모델 메모리 유지 시간 (유휴 후 재로딩 방지) |
+| `RAG_CANDIDATE_LIMIT` | `10` | 본질문 유사도 후보 수 |
+| `DB_POOL_TIMEOUT_SECONDS` | `3` | 풀에서 커넥션을 기다리는 최대 시간 |
+| `DB_STATEMENT_TIMEOUT_MS` | `2000` | 쿼리 1건 최대 실행 시간 (`statement_timeout`) |
+| `REQUEST_DEADLINE_SECONDS` | `13` | 질문 API 요청 전체 데드라인 (15초 미만) |
+| `LLM_REPORT_TIMEOUT_SECONDS` | `120` | 종합 리포트(비동기) LLM 타임아웃 |
+| `KAFKA_BOOTSTRAP_SERVERS` | `localhost:9092` | |
+| `KAFKA_CONSUMERS_ENABLED` | `true` | `false`면 Consumer·Producer를 띄우지 않음 (질문 API만 실행) |
+| `KAFKA_ANSWER_CONSUMER_GROUP` `KAFKA_REPORT_CONSUMER_GROUP` | `ai-answer-analyzer` `ai-report-generator` | 계약 값. 바꾸지 않는다 |
+| `KAFKA_RETRY_INITIAL_SECONDS` `KAFKA_RETRY_MULTIPLIER` `KAFKA_RETRY_MAX_ATTEMPTS` | `1` `2` `3` | 1s→2s→4s 재시도 후 `<토픽>.dlq` |
+| `KAFKA_MAX_POLL_INTERVAL_MS` | `900000` | 리포트 생성이 몇 분 걸릴 수 있어 기본(5분)보다 길게 |
+| `REPORT_PENDING_WAIT_SECONDS` `REPORT_PENDING_POLL_SECONDS` | `60` `2` | 레이스 가드 대기 최대 시간·확인 간격 |
+| `KAFKA_MESSAGE_BUDGET_SECONDS` | `480` | 메시지당 처리 예산. 넘으면 재시도 없이 DLQ (분석 타임아웃 10분 안) |
+| `LLM_BACKGROUND_CONCURRENCY` | `1` | 채점·리포트 LLM 동시 호출 수 (프로세스당) |
+| `LLM_BACKGROUND_DELAY_SECONDS` `LLM_BACKGROUND_QUIET_SECONDS` | `3` `5` | 꼬리질문 우선: 백그라운드 호출 시작 지연, 마지막 꼬리질문 뒤 대기 |
+| `LOG_LEVEL` | `INFO` | |

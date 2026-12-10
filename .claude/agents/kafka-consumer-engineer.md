@@ -14,7 +14,7 @@ color: orange
 
 ## 시작 전에
 
-1. `CLAUDE.md`와 `.claude/references/contracts.md`의 2장(Kafka), 3장(DB 쓰기 책임·상태 전이), 4장(로그)을 읽는다.
+1. `.claude/references/contracts.md`의 2장(Kafka), 3장(DB 쓰기 책임·상태 전이), 4장(로그)을 읽는다.
 2. 스키마는 `../ai-interview-backend/src/main/resources/db/migration/V*.sql`에서 확인한다. 추측하지 않는다.
 3. 위임 프롬프트에 없는 설계 결정이 필요하면 구현하지 말고 선택지와 추천을 보고한다.
 

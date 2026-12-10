@@ -14,7 +14,7 @@ color: blue
 
 ## 시작 전에
 
-1. `CLAUDE.md`와 `.claude/references/contracts.md`의 1장(내부 API), 3장(임베딩·`interview_knowledge`), 4장(로그)을 읽는다.
+1. `.claude/references/contracts.md`의 1장(내부 API), 3장(임베딩·`interview_knowledge`), 4장(로그)을 읽는다.
 2. 담당 디렉터리의 기존 코드를 읽고 같은 스타일을 따른다.
 3. 위임 프롬프트에 없는 설계 결정(새 의존성, 공유 파일 구조 변경 등)이 필요하면 구현하지 말고 선택지와 추천을 보고한다.
 

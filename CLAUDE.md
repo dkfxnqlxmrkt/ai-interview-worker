@@ -40,42 +40,16 @@ pytest -k <이름>                             # 단일 테스트
 ruff format . && ruff check --fix .         # 포맷·린트
 ```
 
+- 테스트 출력은 짧게 본다: 기본 `pytest -q --tb=short`, 실패 재확인은 `pytest -q --lf -x`, 범위를 아는 경우 파일·`-k`로 좁힌다. 통과한 테스트 로그나 긴 출력은 `| tail -30` 등으로 자른다. (`-s`, `-v`, `--log-cli-level`은 원인 분석에 필요할 때만)
 - 통합 테스트는 Docker가 실행 중이어야 한다. (Testcontainers가 `pgvector/pgvector:pg17`·`apache/kafka:3.8.0`을 띄운다 — backend와 같은 이미지)
 - 통합 테스트 DB 스키마는 backend의 Flyway SQL(`../ai-interview-backend/src/main/resources/db/migration/V*.sql`)을 순서대로 적용해 만든다. 스키마를 직접 정의하지 않는다.
 - 단위 테스트에서 LLM·임베딩 모델은 가짜 구현(fake)으로 바꾼다. 실제 LLM을 호출하는 테스트는 기본 실행에서 빼고 마커로 분리한다.
-- 로컬 실행 환경변수는 아래 "환경변수" 절의 키를 쓴다. 앱은 로컬 실행 편의를 위해 `.env`를 읽지만, Claude는 `.env`를 읽지 않고(권한 규칙으로 차단) 커밋하지 않는다.
+- 로컬 실행 환경변수는 아래 "환경변수" 절을 참고한다. 앱은 로컬 실행 편의를 위해 `.env`를 읽지만, Claude는 `.env`를 읽지 않고(권한 규칙으로 차단) 커밋하지 않는다.
 - 로컬 LLM: `ollama pull qwen2.5:3b` 후 `ollama serve`. Ollama 없이 띄우려면 `LLM_PROVIDER=fake`.
 
 ## 환경변수
 
-| 키 | 기본값 | 설명 |
-| --- | --- | --- |
-| `DB_HOST` `DB_PORT` `DB_NAME` `DB_USER` | `localhost` `5432` `ai_interview` `ai_interview` | data-pipeline과 같은 키 |
-| `DB_PASSWORD` | (필수) | 없으면 기동 시 설정 단계에서 실패 |
-| `EMBEDDING_MODEL_NAME` | `jhgan/ko-sroberta-multitask` | 지식 베이스 적재 모델과 같아야 한다 |
-| `LLM_PROVIDER` | `ollama` | `ollama` \| `fake` |
-| `OLLAMA_BASE_URL` | `http://localhost:11434` | |
-| `LLM_MODEL` | `qwen2.5:3b` | |
-| `LLM_TIMEOUT_SECONDS` | `8` | 꼬리질문(동기 API) LLM 타임아웃. Core API 응답 타임아웃(15초)보다 작아야 한다 (0 < x < 15) |
-| `LLM_EVALUATION_TIMEOUT_SECONDS` | `60` | 답변 채점(비동기) LLM 타임아웃 |
-| `LLM_KEEP_ALIVE` | `30m` | Ollama 모델 메모리 유지 시간 (유휴 후 재로딩 방지) |
-| `RAG_CANDIDATE_LIMIT` | `10` | 본질문 유사도 후보 수 |
-| `DB_POOL_TIMEOUT_SECONDS` | `3` | 풀에서 커넥션을 기다리는 최대 시간 |
-| `DB_STATEMENT_TIMEOUT_MS` | `2000` | 쿼리 1건 최대 실행 시간 (`statement_timeout`) |
-| `REQUEST_DEADLINE_SECONDS` | `13` | 질문 API 요청 전체 데드라인 (15초 미만) |
-| `LLM_REPORT_TIMEOUT_SECONDS` | `120` | 종합 리포트(비동기) LLM 타임아웃 |
-| `KAFKA_BOOTSTRAP_SERVERS` | `localhost:9092` | |
-| `KAFKA_CONSUMERS_ENABLED` | `true` | `false`면 Consumer·Producer를 띄우지 않음 (질문 API만 실행) |
-| `KAFKA_ANSWER_CONSUMER_GROUP` `KAFKA_REPORT_CONSUMER_GROUP` | `ai-answer-analyzer` `ai-report-generator` | 계약 값. 바꾸지 않는다 |
-| `KAFKA_RETRY_INITIAL_SECONDS` `KAFKA_RETRY_MULTIPLIER` `KAFKA_RETRY_MAX_ATTEMPTS` | `1` `2` `3` | 1s→2s→4s 재시도 후 `<토픽>.dlq` |
-| `KAFKA_MAX_POLL_INTERVAL_MS` | `900000` | 리포트 생성이 몇 분 걸릴 수 있어 기본(5분)보다 길게 |
-| `REPORT_PENDING_WAIT_SECONDS` `REPORT_PENDING_POLL_SECONDS` | `60` `2` | 레이스 가드 대기 최대 시간·확인 간격 |
-| `KAFKA_MESSAGE_BUDGET_SECONDS` | `480` | 메시지당 처리 예산. 넘으면 재시도 없이 DLQ (분석 타임아웃 10분 안) |
-| `LLM_BACKGROUND_CONCURRENCY` | `1` | 채점·리포트 LLM 동시 호출 수 (프로세스당) |
-| `LLM_BACKGROUND_DELAY_SECONDS` `LLM_BACKGROUND_QUIET_SECONDS` | `3` `5` | 꼬리질문 우선: 백그라운드 호출 시작 지연, 마지막 꼬리질문 뒤 대기 |
-| `LOG_LEVEL` | `INFO` | |
-
-새 설정은 `app/core/config.py`의 `Settings`와 이 표에 함께 추가한다.
+키·기본값·설명은 [.claude/references/env.md](.claude/references/env.md)에 있다. 설정을 추가·변경할 때만 읽는다. 새 설정은 `app/core/config.py`의 `Settings`와 그 표에 함께 추가한다.
 
 ## 프로젝트 구조
 
@@ -126,34 +100,18 @@ tests/unit/  tests/integration/
 
 ## 서브에이전트 작업 방식
 
-메인 세션은 **조율자**다. 이슈를 이해하고 계획을 세우고, 구현·테스트·리뷰는 아래 서브에이전트에 맡긴 뒤 결과를 확인·통합한다. 전체 흐름은 `/implement AIS-n` 스킬에 정의돼 있다.
+메인 세션은 **조율자**다. 구현·테스트·리뷰는 서브에이전트(`rag-llm-engineer`, `kafka-consumer-engineer`, `test-engineer`, `contract-reviewer`)에 맡기고 결과를 확인·통합한다. 흐름과 위임 규칙은 `/implement AIS-n` 스킬에 있다.
 
-| 에이전트 | 담당 | 쓰기 |
-| --- | --- | --- |
-| `rag-llm-engineer` | `app/api`, `app/questions`, `app/rag`, `app/llm`, `app/core` — 질문 API, pgvector 검색, LLM Adapter·프롬프트 (AIS-21) | O |
-| `kafka-consumer-engineer` | `app/consumers`, `app/scoring`, `app/db` — Consumer, 재시도·DLQ, 멱등성, 레이스 가드 (AIS-22) | O |
-| `test-engineer` | `tests/` — pytest 단위·통합 테스트 작성·실행, 실패 원인 보고 | `tests/`만 |
-| `contract-reviewer` | 변경을 contracts.md·Confluence와 대조해 계약 위반·쓰기 책임 위반·정합성 버그 보고 | X (읽기 전용) |
-
-- 서브에이전트는 진행 출력·보고를 모두 한국어로 한다. (각 에이전트 정의의 "언어" 절)
-- 서브에이전트는 이 대화를 보지 못한다. 위임할 때 이슈 키, 작업 범위(파일·함수), 완료 기준, 관련 contracts.md 절, 이미 정한 결정을 프롬프트에 적는다.
-- 쓰기 에이전트를 동시에 돌릴 때는 담당 디렉터리가 겹치지 않게 나눈다. 겹치면 순서대로 실행한다. (공유 파일 `app/core/*`, `pyproject.toml`은 메인 세션 또는 한 에이전트만 고친다)
-- 서브에이전트는 커밋·푸시·Jira 변경을 하지 않는다. 그건 메인 세션이 스킬(`/commit`, `/pr`, `/finish`)로 한다.
-- 서브에이전트의 보고를 그대로 믿지 않는다. 테스트 통과 주장은 메인 세션이 `pytest`로 다시 확인한다.
 - 작은 수정(한두 파일, 계약 무관)은 위임하지 않고 메인 세션이 직접 한다.
+- 서브에이전트의 보고를 그대로 믿지 않는다. 테스트 통과 주장은 메인 세션이 `pytest`로 다시 확인한다.
+- 서브에이전트는 커밋·푸시·Jira 변경을 하지 않는다.
 
 ## Git 워크플로
 
-Git 규칙은 아래 문서를 따른다. (규칙 원본은 Confluence, 레포 내 요약은 CONTRIBUTING.md — 이 파일에 중복 작성하지 않는다.)
+Git 규칙(브랜치·커밋·PR)은 [CONTRIBUTING.md](CONTRIBUTING.md)에 있다. 브랜치 생성·커밋·PR·병합 작업을 할 때만 읽는다. 규칙 원본은 Confluence다.
 
-@CONTRIBUTING.md
-
-Claude Code 작업 시 추가 사항:
-
-- 커밋은 `git commit -m`/`-F`로 작성하므로 `.gitmessage.txt` 템플릿이 적용되지 않는다. Commit Convention의 body/footer 형식을 직접 따른다.
-- `commit-msg` 훅에서 커밋이 거부되면 메시지를 고쳐 다시 커밋한다. `--no-verify`로 우회하지 않는다.
-- `gh pr create`는 PR 템플릿을 자동 적용하지 않으므로 템플릿 항목을 직접 채운다. → `/pr` 스킬 사용
 - 작업 사이클 스킬: `/start AIS-n` → `/implement AIS-n`(서브에이전트 구현) → `/commit` → `/pr` → `/finish`
+- `main`, `develop`에 직접 커밋하지 않는다. `--no-verify`로 훅을 우회하지 않는다.
 - Python 파일을 수정하면 PostToolUse 훅이 해당 파일에 `ruff format`·`ruff check --fix`를 적용한다. 훅이 남은 린트 오류를 보고하면 그 위치를 고친다.
 - 훅이 파일을 다시 쓰므로, 같은 파일을 이어서 수정할 때는 최신 내용을 다시 읽고 수정한다.
 
