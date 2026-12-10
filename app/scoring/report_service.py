@@ -49,6 +49,7 @@ from app.db.interview_repository import (
     SessionRow,
 )
 from app.llm.base import LLMAdapter
+from app.llm.priority import SessionGate
 from app.scoring.answer_service import tag_counts, to_analysis_values
 from app.scoring.policy import (
     AnalysisStatus,
@@ -109,9 +110,11 @@ class ReportService:
         pending_poll_seconds: float = 2.0,
         clock: Clock = time.monotonic,
         sleep: Sleep = asyncio.sleep,
+        session_gate: SessionGate | None = None,
     ) -> None:
         self._repo = repository
         self._llm = llm
+        self._session_gate = session_gate
         self._group = consumer_group
         self._wait_seconds = pending_wait_seconds
         self._poll_seconds = pending_poll_seconds
@@ -123,6 +126,10 @@ class ReportService:
     ) -> ReportProcessingResult:
         session_id = payload.session_id
         log_extra = {"sessionId": session_id, "eventId": str(event_id)}
+
+        # 0. 면접 종료 → 다음 질문이 더 없으므로 그 세션의 답변 채점 세션 대기를 바로 푼다
+        if self._session_gate is not None:
+            self._session_gate.note_session_finished(session_id)
 
         # 1. 멱등성
         if await self._repo.is_processed(event_id, self._group):

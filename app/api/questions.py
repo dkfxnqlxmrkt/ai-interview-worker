@@ -3,6 +3,10 @@
 요청마다 INFO 로그 1줄(questionType, knowledgeId, fallback, elapsedMs, next는 sessionId).
 질문·답변 원문은 로그에 넣지 않는다.
 
+`/next`는 처리가 끝나면(성공·실패 모두) 세션 게이트에 `note_question_served(sessionId, nextStep)`를
+기록한다.
+그 세션의 answer.submitted 채점이 이것을 기다렸다가 시작한다. (app/llm/priority.py)
+
 서비스 처리 전체를 `request_deadline_seconds`(< 15초) 데드라인으로 감싼다. 넘기면 진행 중인
 DB·LLM 호출을 취소하고 503 `DEADLINE_EXCEEDED`로 응답한다. (app/api/errors.py)
 """
@@ -15,10 +19,11 @@ from typing import Annotated, Any
 
 from fastapi import APIRouter, Depends
 
-from app.api.deps import get_question_service
+from app.api.deps import get_question_service, get_session_gate
 from app.api.errors import RequestDeadlineExceededError
 from app.api.schemas import FirstQuestionRequest, NextQuestionRequest, QuestionResponse
 from app.core.config import get_settings
+from app.llm.priority import SessionGate
 from app.questions.service import QuestionResult, QuestionService
 
 logger = logging.getLogger(__name__)
@@ -33,6 +38,7 @@ def get_request_deadline_seconds() -> float:
 
 ServiceDep = Annotated[QuestionService, Depends(get_question_service)]
 DeadlineDep = Annotated[float, Depends(get_request_deadline_seconds)]
+SessionGateDep = Annotated[SessionGate | None, Depends(get_session_gate)]
 
 
 def _elapsed_ms(started: float) -> int:
@@ -91,19 +97,27 @@ async def first_question(
 
 @router.post("/next", response_model=QuestionResponse, response_model_by_alias=True)
 async def next_question(
-    body: NextQuestionRequest, service: ServiceDep, deadline_seconds: DeadlineDep
+    body: NextQuestionRequest,
+    service: ServiceDep,
+    deadline_seconds: DeadlineDep,
+    session_gate: SessionGateDep,
 ) -> QuestionResponse:
     started = time.perf_counter()
-    result = await _within_deadline(
-        service.next_question(
-            occupation=body.occupation,
-            experience=body.experience,
-            next_step=body.next_step,
-            max_questions=body.max_questions,
-            qa_history=[item.to_turn() for item in body.qa_history],
-        ),
-        deadline_seconds,
-        started,
-    )
+    try:
+        result = await _within_deadline(
+            service.next_question(
+                occupation=body.occupation,
+                experience=body.experience,
+                next_step=body.next_step,
+                max_questions=body.max_questions,
+                qa_history=[item.to_turn() for item in body.qa_history],
+            ),
+            deadline_seconds,
+            started,
+        )
+    finally:
+        # 성공·대체·실패 모두. 이 세션의 답변 채점이 다음 질문 응답을 기다리고 있다
+        if session_gate is not None:
+            session_gate.note_question_served(body.session_id, body.next_step)
     _log_result("next question selected", result, started, sessionId=body.session_id)
     return _to_response(result)

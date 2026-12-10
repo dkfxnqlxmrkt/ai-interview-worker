@@ -6,6 +6,9 @@
 3. COMPLETED·SKIPPED 문항은 채점하지 않는다(멱등성만 기록)
 4. claim(PENDING·ANALYZING·FAILED → ANALYZING). 실패하면 SKIPPED
 5. LLM 채점 — 트랜잭션 밖. LLMError는 그대로 던진다(Consumer가 재시도·DLQ 판단)
+   세션 게이트가 있으면 먼저 그 세션의 다음 질문 응답(또는 면접 종료, 상한 30s)을 기다린 뒤
+   고정 delay 없이 채점한다. 꼬리질문이 채점보다 먼저 Ollama를 쓰게 하려는 것.
+   (app/llm/priority.py) 판정은 문항 순번: 응답이 끝난 `nextStep` > 이벤트 `step`이면 해제.
    채점 결과에는 답변 의도·감정 태그(답변 문장 번호 + 분류)가 함께 온다(LLM 호출은 1회).
    번호를 원문 문장으로 바꿔 저장한다(`to_analysis_values`). 태그가 모두 걸러져도 채점은 성공이다.
 6. 한 트랜잭션: processed_events INSERT(0행이면 롤백·DUPLICATE) → 분석 결과 저장 → 커밋
@@ -25,6 +28,7 @@ from uuid import UUID
 from app.consumers.events import AnswerSubmittedPayload, InvalidEventError
 from app.db.interview_repository import AnalysisValues, PgInterviewRepository
 from app.llm.base import AnswerEvaluation, AnswerEvaluationRequest, LLMAdapter
+from app.llm.priority import SessionGate
 from app.scoring.policy import (
     build_evaluation_request,
     map_emotion_tags,
@@ -69,10 +73,13 @@ class AnswerScoringService:
         repository: PgInterviewRepository,
         llm: LLMAdapter,
         consumer_group: str = DEFAULT_ANSWER_CONSUMER_GROUP,
+        *,
+        session_gate: SessionGate | None = None,
     ) -> None:
         self._repo = repository
         self._llm = llm
         self._group = consumer_group
+        self._session_gate = session_gate
 
     async def process(self, event_id: UUID, payload: AnswerSubmittedPayload) -> AnswerScoringResult:
         qa_log_id = payload.qa_log_id
@@ -104,7 +111,7 @@ class AnswerScoringService:
             "answer evaluation started",
             extra={**log_extra, "answerLength": len(request.answer_text)},
         )
-        evaluation = await self._llm.evaluate_answer(request)  # LLMError는 Consumer로
+        evaluation = await self._evaluate(payload.session_id, payload.step, request)
         values = to_analysis_values(evaluation, request)
 
         async with self._repo.transaction() as conn:
@@ -125,6 +132,17 @@ class AnswerScoringService:
             extra={**log_extra, "score": float(values.score), **tag_counts(values)},
         )
         return AnswerScoringResult(Outcome.PROCESSED, qa_log_id, values.score)
+
+    async def _evaluate(
+        self, session_id: int, answered_step: int, request: AnswerEvaluationRequest
+    ) -> AnswerEvaluation:
+        """LLM 채점. LLMError는 그대로 Consumer로 던진다."""
+        gate = self._session_gate
+        if gate is None:
+            return await self._llm.evaluate_answer(request)
+        # 세마포어 밖에서 그 세션의 다음 질문 응답을 기다린 뒤, 고정 delay 없이 채점한다
+        await gate.wait_for_next_question(session_id, answered_step)
+        return await gate.evaluate_answer_after_session_wait(request)
 
     async def _skip(
         self, event_id: UUID, qa_log_id: int, reason: str, log_extra: dict

@@ -37,6 +37,7 @@ from app.consumers.runner import (
 from app.core.config import Settings
 from app.db.interview_repository import PgInterviewRepository
 from app.llm.base import LLMAdapter
+from app.llm.priority import SessionGate
 from app.scoring.answer_service import AnswerScoringService
 from app.scoring.report_service import ReportService
 
@@ -193,18 +194,24 @@ def build_kafka_runtime(
     producer_factory: ProducerFactory | None = None,
     consumer_factory: ConsumerFactory | None = None,
     poll_timeout_ms: int = DEFAULT_POLL_TIMEOUT_MS,
+    session_gate: SessionGate | None = None,
 ) -> KafkaRuntime:
+    """`session_gate`는 lifespan이 `llm`과 같은 `PriorityLLMAdapter`를 넘긴다.
+    없으면 답변 채점도 세션 대기 없이 기존 delay 경로를 탄다."""
     repository = PgInterviewRepository(pool)
     answer_group = settings.kafka_answer_consumer_group
     report_group = settings.kafka_report_consumer_group
     return KafkaRuntime(
-        answer_service=AnswerScoringService(repository, llm, consumer_group=answer_group),
+        answer_service=AnswerScoringService(
+            repository, llm, consumer_group=answer_group, session_gate=session_gate
+        ),
         report_service=ReportService(
             repository,
             llm,
             consumer_group=report_group,
             pending_wait_seconds=settings.report_pending_wait_seconds,
             pending_poll_seconds=settings.report_pending_poll_seconds,
+            session_gate=session_gate,
         ),
         answer_group=answer_group,
         report_group=report_group,

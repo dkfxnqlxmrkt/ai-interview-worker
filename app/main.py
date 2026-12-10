@@ -3,6 +3,7 @@
 - 로깅은 create_app 시점에 설정한다(uvicorn이 자체 log_config를 먼저 적용하므로).
 - lifespan: DB 풀 → 임베딩 모델(로드·워밍업) → 저장소 → LLM Adapter(생성·우선순위 게이트·워밍업)
   → QuestionService. 게이트로 감싼 같은 LLM 인스턴스를 QuestionService와 Kafka 런타임이 공유한다.
+  같은 인스턴스를 세션 게이트(`app.state.session_gate`, Kafka 런타임 `session_gate`)로도 쓴다.
   LLM 워밍업 실패는 기동을 막지 않는다(WARNING 로그). `LLM_PROVIDER=fake`면 워밍업하지 않는다.
   모델은 여기서 한 번만 로드한다. 종료 시 LLM Adapter·풀을 닫는다.
 - `KAFKA_CONSUMERS_ENABLED=true`면 마지막에 Kafka 런타임(Producer → Consumer 2개)을 백그라운드로
@@ -82,9 +83,11 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
             llm,
             candidate_limit=settings.rag_candidate_limit,
         )
+        # 세션 게이트도 같은 인스턴스. /next 라우터가 응답 기록, Kafka 런타임이 대기·종료 기록
+        app.state.session_gate = llm
 
         if settings.kafka_consumers_enabled:
-            kafka_runtime = build_kafka_runtime(settings, pool, llm)
+            kafka_runtime = build_kafka_runtime(settings, pool, llm, session_gate=llm)
             # ExitStack은 역순으로 닫으므로 LLM·풀보다 먼저 정지한다
             stack.push_async_callback(kafka_runtime.stop)
             await kafka_runtime.start()
