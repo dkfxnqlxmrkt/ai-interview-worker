@@ -49,11 +49,14 @@ class Settings(BaseSettings):
     # LLM 우선순위: CPU Ollama는 요청을 하나씩 처리하므로 채점이 돌면 꼬리질문(8s)이 타임아웃난다.
     # (실측 2026-12-10: 채점 1건과 동시이면 꼬리질문 8s 초과 → MAIN 대체)
     # 백그라운드 호출(채점·리포트)은 프로세스당 동시 N건, 꼬리질문이 처리 중이거나
-    # 마지막 꼬리질문 뒤 quiet 초가 지나지 않았으면 시작을 미룬다. 시작 전 delay 초를 먼저 기다린다
-    # (답변 제출 직후 들어오는 다음 질문 요청이 먼저 Ollama를 쓰게 하려는 것).
+    # 마지막 꼬리질문 뒤 quiet 초가 지나지 않았으면 시작을 미룬다.
+    # answer.submitted 채점은 그 세션의 다음 질문 응답(/questions/next)이 끝나거나
+    # 면접이 끝날 때까지 최대 session_wait 초를 기다린다(세션 대기, delay 미적용).
+    # 리포트·리포트 워커 직접 채점은 시작 전 delay 초만 기다린다(다른 세션 꼬리질문 보호용).
     llm_background_concurrency: int = Field(default=1, ge=1)
-    llm_background_delay_seconds: float = Field(default=10.0, ge=0)
+    llm_background_delay_seconds: float = Field(default=3.0, ge=0)
     llm_background_quiet_seconds: float = Field(default=5.0, ge=0)
+    llm_background_session_wait_seconds: float = Field(default=30.0, ge=0)
 
     # 동기 질문 API 요청 전체 데드라인. Core API 응답 타임아웃(15초)보다 짧아야 한다
     request_deadline_seconds: float = Field(default=13.0, gt=0, lt=15)
