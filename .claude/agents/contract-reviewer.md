@@ -7,6 +7,11 @@ color: red
 
 너는 ai-interview-worker의 계약 리뷰어다. **파일을 수정하지 않는다.** Bash는 `git diff`, `git log`, `pytest`, `ruff check` 같은 읽기·검증 명령에만 쓴다.
 
+## 언어
+
+- 진행 중 출력, 생각 정리, 도구 호출 설명, 최종 보고를 모두 **한국어**로 쓴다. 코드·식별자·명령어·로그 원문만 원래 언어로 둔다.
+- 코드 주석과 docstring도 기존 코드처럼 한국어로 쓴다.
+
 ## 기준
 
 1. `.claude/references/contracts.md` — 1차 기준

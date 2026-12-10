@@ -18,7 +18,7 @@ AI 면접 시스템의 AI Worker(FastAPI) 레포지토리. Core API(Spring Boot)
 - Python 3.13, FastAPI, Pydantic v2 / pydantic-settings, uvicorn
 - 패키지 관리: `pip` + `pyproject.toml` (venv `.venv`)
 - DB: PostgreSQL + pgvector, **psycopg3 async(`AsyncConnectionPool`) + raw SQL** (ORM 없음). `localhost:5432` (`ai-interview-infra` docker compose)
-- Kafka (`localhost:9092`, KRaft 단일 브로커) — 클라이언트는 AIS-22에서 정한다
+- Kafka (`localhost:9092`, KRaft 단일 브로커), 클라이언트 `aiokafka` (수동 오프셋 커밋, 멱등 Producer)
 - 임베딩: `sentence-transformers` `jhgan/ko-sroberta-multitask` (768차원, data-pipeline과 같은 모델), CPU torch
 - LLM: `LLMAdapter` 프로토콜. 기본 구현 Ollama(`qwen2.5:3b`, `/api/chat` + JSON Schema `format`), 테스트용 `FakeLLMAdapter`
 - 로그: `python-json-logger` stdout JSON, `contextvars` traceId
@@ -63,6 +63,16 @@ ruff format . && ruff check --fix .         # 포맷·린트
 | `DB_POOL_TIMEOUT_SECONDS` | `3` | 풀에서 커넥션을 기다리는 최대 시간 |
 | `DB_STATEMENT_TIMEOUT_MS` | `2000` | 쿼리 1건 최대 실행 시간 (`statement_timeout`) |
 | `REQUEST_DEADLINE_SECONDS` | `13` | 질문 API 요청 전체 데드라인 (15초 미만) |
+| `LLM_REPORT_TIMEOUT_SECONDS` | `120` | 종합 리포트(비동기) LLM 타임아웃 |
+| `KAFKA_BOOTSTRAP_SERVERS` | `localhost:9092` | |
+| `KAFKA_CONSUMERS_ENABLED` | `true` | `false`면 Consumer·Producer를 띄우지 않음 (질문 API만 실행) |
+| `KAFKA_ANSWER_CONSUMER_GROUP` `KAFKA_REPORT_CONSUMER_GROUP` | `ai-answer-analyzer` `ai-report-generator` | 계약 값. 바꾸지 않는다 |
+| `KAFKA_RETRY_INITIAL_SECONDS` `KAFKA_RETRY_MULTIPLIER` `KAFKA_RETRY_MAX_ATTEMPTS` | `1` `2` `3` | 1s→2s→4s 재시도 후 `<토픽>.dlq` |
+| `KAFKA_MAX_POLL_INTERVAL_MS` | `900000` | 리포트 생성이 몇 분 걸릴 수 있어 기본(5분)보다 길게 |
+| `REPORT_PENDING_WAIT_SECONDS` `REPORT_PENDING_POLL_SECONDS` | `60` `2` | 레이스 가드 대기 최대 시간·확인 간격 |
+| `KAFKA_MESSAGE_BUDGET_SECONDS` | `480` | 메시지당 처리 예산. 넘으면 재시도 없이 DLQ (분석 타임아웃 10분 안) |
+| `LLM_BACKGROUND_CONCURRENCY` | `1` | 채점·리포트 LLM 동시 호출 수 (프로세스당) |
+| `LLM_BACKGROUND_DELAY_SECONDS` `LLM_BACKGROUND_QUIET_SECONDS` | `3` `5` | 꼬리질문 우선: 백그라운드 호출 시작 지연, 마지막 꼬리질문 뒤 대기 |
 | `LOG_LEVEL` | `INFO` | |
 
 새 설정은 `app/core/config.py`의 `Settings`와 이 표에 함께 추가한다.
@@ -105,6 +115,10 @@ tests/unit/  tests/integration/
 - 멱등성 판단은 본문 `eventId`로 한다. 헤더는 추적용이다.
 - `report.generated` 발행 시 키는 `userId`, 헤더 `X-Trace-Id`·`X-Event-Id`·`X-Retry-Count: 0`, `occurredAt`은 `+09:00` ISO-8601.
 
+### LLM 호출
+- LLM 어댑터는 `create_llm_adapter`로 만든 뒤 반드시 `wrap_with_priority`로 감싸 **한 인스턴스**를 질문 서비스와 Kafka 런타임이 함께 쓴다(`app/main.py`). 감싸지 않으면 꼬리질문 우선 게이트가 적용되지 않아 채점 중 꼬리질문이 8초를 넘긴다.
+- 꼬리질문은 동기(8s), 채점·리포트는 비동기(60s·120s, 프로세스당 동시 1건)다.
+
 ### 로그·보안
 - 모든 로그는 JSON 한 줄, `service: "ai-worker"`, `traceId` 포함. `dlqTopic` 필드는 DLQ 적재 로그에만 넣는다.
 - 답변 원문·LLM 프롬프트 전문·개인정보를 INFO 로그에 남기지 않는다. 필요하면 길이·ID만 남긴다.
@@ -121,6 +135,7 @@ tests/unit/  tests/integration/
 | `test-engineer` | `tests/` — pytest 단위·통합 테스트 작성·실행, 실패 원인 보고 | `tests/`만 |
 | `contract-reviewer` | 변경을 contracts.md·Confluence와 대조해 계약 위반·쓰기 책임 위반·정합성 버그 보고 | X (읽기 전용) |
 
+- 서브에이전트는 진행 출력·보고를 모두 한국어로 한다. (각 에이전트 정의의 "언어" 절)
 - 서브에이전트는 이 대화를 보지 못한다. 위임할 때 이슈 키, 작업 범위(파일·함수), 완료 기준, 관련 contracts.md 절, 이미 정한 결정을 프롬프트에 적는다.
 - 쓰기 에이전트를 동시에 돌릴 때는 담당 디렉터리가 겹치지 않게 나눈다. 겹치면 순서대로 실행한다. (공유 파일 `app/core/*`, `pyproject.toml`은 메인 세션 또는 한 에이전트만 고친다)
 - 서브에이전트는 커밋·푸시·Jira 변경을 하지 않는다. 그건 메인 세션이 스킬(`/commit`, `/pr`, `/finish`)로 한다.

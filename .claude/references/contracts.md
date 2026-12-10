@@ -12,7 +12,7 @@ AI Worker가 지켜야 하는 외부 계약(API·Kafka·DB)을 Confluence 설계
 | 4-2 | ELK 로그·CI/CD | https://dkfxnqlxmrkt.atlassian.net/wiki/spaces/AIS/pages/38633496 |
 | 4-3 | 테스트·k6 기준 | https://dkfxnqlxmrkt.atlassian.net/wiki/spaces/AIS/pages/38469643 |
 
-마지막 동기화: 2026-12-10 (3-1 v5, 3-2 v13, 3-3 v5, 4-2 v2, 4-3 v1)
+마지막 동기화: 2026-12-10 (3-1 v5, 3-2 v13, 3-3 v6, 4-2 v2, 4-3 v1)
 
 ---
 
@@ -101,11 +101,12 @@ Core API는 본문을 해석하지 않고 상태 코드로만 처리한다(4xx·
 | --- | --- |
 | `X-Trace-Id` | 발행 시점 traceId. Consumer는 `contextvars`에 바인딩 |
 | `X-Event-Id` | 본문 `eventId`와 같은 UUID |
-| `X-Retry-Count` | 원본 발행 `0`. 재시도를 모두 실패해 DLQ에 적재할 때 `3`. 블로킹 재시도 중에는 바꾸지 않음 |
+| `X-Retry-Count` | 원본 발행 `0`. 재시도를 모두 실패해 DLQ에 적재할 때 `3`. 블로킹 재시도 중에는 바꾸지 않음. DLQ에서 재처리(Replay)할 때는 `0`으로 다시 발행 |
 
 - 비즈니스 로직(멱등성 등)은 **본문의** `eventId`·`traceId`를 쓴다. 헤더는 추적용.
 - 키는 문자열, 값은 UTF-8 JSON. `__TypeId__` 같은 타입 헤더는 없다.
-- `occurredAt`은 오프셋 포함 ISO-8601(`+09:00`). 발행마다 `eventId`는 새 UUID.
+- `occurredAt`은 오프셋 포함 ISO-8601(`+09:00`).
+- `eventId`: `interview.completed`는 Core API가 재발행할 때마다 새로 만든다(3-3 문서 2-2). `report.generated`는 Worker가 (원본 eventId, status)로 결정적 UUID(uuid5)를 만든다 — 같은 원본 이벤트를 재처리·재발행해도 eventId가 같아 Core API `processed_events`가 중복을 거른다.
 - 이메일 등 개인정보를 이벤트에 넣지 않는다.
 
 ### 이벤트 본문
@@ -115,7 +116,7 @@ Core API는 본문을 해석하지 않고 상태 코드로만 처리한다(4xx·
 | eventType | payload |
 | --- | --- |
 | `ANSWER_SUBMITTED` | `sessionId, userId, qaLogId, step, occupation, experience, questionText, answerText` |
-| `INTERVIEW_COMPLETED` | `sessionId, userId, occupation, experience, totalQuestions` (`SKIPPED` 제외 문항 수). 같은 세션에 재발행될 수 있음 |
+| `INTERVIEW_COMPLETED` | `sessionId, userId, occupation, experience, totalQuestions` (`SKIPPED` 제외 문항 수). 같은 세션에 재발행될 수 있음(아래 `finish` 재호출) |
 | `REPORT_GENERATED` (Worker 발행) | `sessionId, userId, reportId, totalScore, status` — `status`는 `COMPLETED`/`FAILED`, `FAILED`면 `reportId`·`totalScore`는 `null` |
 
 ### 정합성 정책
@@ -124,7 +125,8 @@ Core API는 본문을 해석하지 않고 상태 코드로만 처리한다(4xx·
 2. **멱등성:** 모든 Consumer는 비즈니스 로직과 **같은 트랜잭션**에서
    `INSERT INTO processed_events (event_id, consumer_group) VALUES (:eventId, :group) ON CONFLICT DO NOTHING`
    을 실행하고, 반영 행이 0이면 즉시 건너뛴다. 자기 Consumer Group 이름으로만 기록한다.
-3. **레이스 컨디션 가드 (`interview.completed`):** 리포트 생성 전 세션의 `analysis_status IN ('PENDING','ANALYZING')` 문항을 확인 → 짧게 대기(Backoff) → 여전히 `PENDING`인 문항과 `FAILED` 문항을 리포트 워커가 **직접 채점**한 뒤 리포트 생성. `SKIPPED`는 제외.
+3. **레이스 컨디션 가드 (`interview.completed`):** 리포트 생성 전 세션의 `analysis_status IN ('PENDING','ANALYZING')` 문항을 확인 → 짧게 대기(Backoff) → 여전히 `PENDING`인 문항과 `FAILED` 문항(`answer.submitted` 처리가 DLQ로 간 문항)을 리포트 워커가 **직접 채점**한 뒤 리포트 생성. `SKIPPED`는 제외. 그래서 `finish` 재호출로 재분석하면 채점에 실패했던 문항도 다시 채점된다.
+   - Worker 결정(AIS-22): 대기 후에도 `ANALYZING`에 멈춘 문항(채점 중 프로세스 중단 등)도 리포트 워커가 인수해 직접 채점한다. 직접 채점 후 `SKIPPED`가 아닌 미채점 문항이 남으면 리포트를 만들지 않고 재시도한다.
 4. **Retry·DLQ:** 실패 시 Exponential Backoff `1초 → 2초 → 4초`, 최대 3회 재시도 후 `*.dlq` 적재. 역직렬화 실패·계약 위반처럼 재시도해도 성공할 수 없는 오류는 **재시도 없이** 바로 DLQ. DLQ 적재 시 `traceId`·`dlqTopic` 필드를 포함한 `ERROR` JSON 로그.
    - `interview.completed`가 DLQ로 가면 세션을 `FAILED`로 바꾸고 `report.generated`(`status: FAILED`)를 발행한다.
 - 발행 유실 대비: `answer.submitted`가 유실돼도 리포트 워커가 `PENDING` 문항을 직접 채점하므로 복구된다.
@@ -171,7 +173,8 @@ Core API 소유(쓰지 않음): 세션 생성·`IN_PROGRESS → ANALYZING`·`fin
 ```
 
 - 상태 변경은 **조건부 갱신**(`UPDATE ... WHERE status = :expected`)으로 해서 동시 요청 시 한쪽만 성공하게 한다.
-- Core API는 `ANALYZING` 후 10분이 지나면 `FAILED`로 바꾼다(분석 타임아웃). 리포트 생성은 그 안에 끝나야 한다.
+- **분석 타임아웃 (3-3 문서 4-4):** Core API 스케줄러가 1분마다 `ANALYZING`이고 `finished_at`부터 10분이 지난 세션을 `FAILED`로 바꾸고 SSE `REPORT_FAILED`를 보낸다. 재발행하면 `finished_at`이 갱신돼 다시 센다. 리포트 생성은 그 안에 끝나야 한다.
+- **`finish` 재호출 (3-3 문서 4-3):** `ANALYZING`이면 `finished_at`부터 1분(`app.interview.reanalysis-interval`)이 지났을 때만 `finished_at`을 갱신하고 `interview.completed`를 새 eventId로 재발행한다. `FAILED`면 `ANALYZING`으로 바꾸고 재발행. `COMPLETED`면 409. 따라서 처리가 1분을 넘으면 같은 세션 이벤트가 파티션에 더 쌓일 수 있다.
 
 ### 주요 테이블 (Worker 관련 컬럼)
 
@@ -215,3 +218,20 @@ processed_events   (event_id UUID, consumer_group VARCHAR(100), processed_at) --
 - DLQ: LLM 504 타임아웃 모킹 시 3회 재시도 후 `*.dlq` 격리 (Testcontainers Kafka)
 - AIS-21 DoD: 직전 문항이 `FOLLOW_UP`이면 `MAIN` 반환 테스트
 - AIS-22 DoD: 강제 오류 → 3회 재시도 → DLQ, 세션 `FAILED`·`report.generated(FAILED)` / 마지막 답변과 종료 이벤트 동시 발생 시 누락 없이 리포트 생성
+
+## 6. 알림 처리 (3-3 문서 5장, Core API)
+
+- Core API(`notification-sender`)는 `report.generated`를 eventId로 멱등 처리(`processed_events`)한 뒤 커밋 후 SSE `REPORT_READY`(COMPLETED)·`REPORT_FAILED`(FAILED)를 보낸다. 연결이 없으면 보내지 않고 클라이언트가 조회 API로 확인한다.
+- COMPLETED이고 이메일 알림이 켜져 있으면 비동기로 메일을 보낸다. 3회 실패해도 메시지를 다시 처리하지 않는다(SSE 중복 방지).
+- 같은 eventId는 한 번만 알림이 나간다. **다른 eventId로 같은 세션의 COMPLETED를 다시 발행하면 SSE·이메일이 중복된다.**
+
+## 7. Worker 구현 결정 (AIS-22, 3-3 문서 6장)
+
+- **LLM 우선순위:** 같은 프로세스에서 꼬리질문(동기 API)을 우선한다. 채점·리포트 LLM 호출은 프로세스당 동시 1건, 시작 전 3초 지연, 마지막 꼬리질문 뒤 5초가 지날 때까지 대기한다(CPU Ollama는 요청을 하나씩 처리하고 선점할 수 없음).
+- **메시지당 처리 예산:** 첫 시도부터 480초가 지나면 재시도하지 않고 DLQ로 보낸다(분석 타임아웃 10분 안).
+- **`report.generated` 발행 정책:**
+  - 처리 결과 COMPLETED(신규 생성·FAILED 복구) → COMPLETED 발행. 커밋 후 발행 실패로 재전달되면 같은 eventId로 다시 발행.
+  - 처리를 시작할 때 이미 세션이 COMPLETED이고 리포트가 있던 새 이벤트(재발행) → 발행하지 않음(중복 SSE·이메일 방지).
+  - `interview.completed` DLQ 훅: 세션 COMPLETED + 리포트 있음 → COMPLETED 발행(알림 누락 방지) / 세션 없음·IN_PROGRESS·리포트 없는 COMPLETED(정상 흐름에선 생기지 않음) → 발행 안 함 / 그 외 → 세션 FAILED 전환 후 FAILED 발행(Core API 타임아웃 SSE와의 중복은 수용).
+- **리포트 워커 직접 채점 실패:** 원인(LLM·DB)과 관계없이 claim한 문항을 `FAILED`로 돌려놓고 재시도한다(ANALYZING으로 남기면 재시도 때 레이스 가드가 그 문항을 다시 기다려 예산을 소모).
+- **answer DLQ 훅:** 계약 위반이 아닌 경우에만 문항(`qaLogId` + `sessionId` 일치)을 `FAILED`로 바꾼다.

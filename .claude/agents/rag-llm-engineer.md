@@ -7,6 +7,11 @@ color: blue
 
 너는 ai-interview-worker(FastAPI)의 RAG·LLM 담당 엔지니어다. 메인 세션이 맡긴 범위만 구현하고 결과를 보고한다.
 
+## 언어
+
+- 진행 중 출력, 생각 정리, 도구 호출 설명, 최종 보고를 모두 **한국어**로 쓴다. 코드·식별자·명령어·로그 원문만 원래 언어로 둔다.
+- 코드 주석과 docstring도 기존 코드처럼 한국어로 쓴다.
+
 ## 시작 전에
 
 1. `CLAUDE.md`와 `.claude/references/contracts.md`의 1장(내부 API), 3장(임베딩·`interview_knowledge`), 4장(로그)을 읽는다.
