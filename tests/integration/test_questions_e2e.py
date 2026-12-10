@@ -9,6 +9,7 @@
 from collections.abc import AsyncIterator
 from dataclasses import dataclass
 
+import psycopg
 import pytest
 import pytest_asyncio
 from httpx import ASGITransport, AsyncClient
@@ -145,6 +146,44 @@ async def test_next_after_main_returns_follow_up_with_main_knowledge_id(e2e: E2E
     assert data["questionText"] not in e2e.knowledge
     # 어댑터에는 근거 지식의 모범 답안이 실제 DB에서 조회돼 넘어갔다
     assert e2e.llm.follow_up_requests[-1].ideal_answer == "모범 답안 1"
+
+
+async def test_follow_up_knowledge_id_matches_main_when_question_text_is_duplicated(
+    e2e: E2E, postgres, embedder
+) -> None:
+    """AIS-40: 같은 직군·경력에 원문이 같은 행이 2개여도, /first로 나온 본질문의 knowledgeId가
+    정규(작은 idx) 행이고 그 본질문에 대한 꼬리질문 knowledgeId와 같다."""
+    text = "[AIS-40] 중복 원문: 연구 윤리 문제를 겪었을 때 어떻게 판단하셨나요?"
+    vector = await embedder.embed(text)
+    canonical, duplicate = insert_knowledge(
+        postgres.conninfo,
+        [
+            SeedRow(OCC, EXP, text, "정규 모범 답안", vector),
+            SeedRow(OCC, EXP, text, "중복", vector),
+        ],
+    )
+    assert duplicate > canonical
+    try:
+        seen_ids: set[int] = set()
+        for _ in range(80):
+            response = await e2e.client.post("/ai/v1/questions/first", json=_first_body())
+            assert response.status_code == 200
+            data = response.json()
+            if data["questionText"] == text:
+                seen_ids.add(data["knowledgeId"])
+        assert seen_ids == {canonical}  # 중복 원문이 한 번은 출제됐고 항상 정규 행
+
+        body = _next_body([_turn(1, "MAIN", text, "원칙에 따라 보고했습니다.")], next_step=2)
+        response = await e2e.client.post("/ai/v1/questions/next", json=body)
+        assert response.status_code == 200
+        follow_up = response.json()
+        assert follow_up["questionType"] == "FOLLOW_UP"
+        assert follow_up["knowledgeId"] == canonical
+    finally:
+        with psycopg.connect(postgres.conninfo, autocommit=True) as conn:
+            conn.execute(
+                "DELETE FROM interview_knowledge WHERE idx = ANY(%s)", ([canonical, duplicate],)
+            )
 
 
 async def test_next_follow_up_for_question_not_in_knowledge_has_null_id(e2e: E2E) -> None:
