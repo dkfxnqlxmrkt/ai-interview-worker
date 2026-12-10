@@ -36,8 +36,9 @@ editJiraIssue는 배열 필드를 통째로 덮어쓴다. 개인 레이블을 �
 | AIS-11 6. 면접 세션·Kafka 이벤트 파이프라인 및 SSE 알림 | `event-pipeline` |
 | AIS-13 7. AI Worker(FastAPI) RAG·LLM 및 비동기 처리 | `ai-worker` |
 | AIS-12 8. React 프론트엔드 면접 UI 및 실시간 연동 | `frontend` |
-| AIS-14 9. k3s 클라우드 인프라·GitOps CI/CD 및 ELK 관측성 | `infra` |
-| AIS-15 10. 테스트 자동화 및 k6 성능·부하 검증 | `qa` |
+| AIS-42 9. 서비스별 Dockerfile 및 컨테이너 이미지 구축 | `container` |
+| AIS-14 10. k3s 클라우드 인프라·GitOps CI/CD 및 ELK 관측성 | `infra` |
+| AIS-15 11. 테스트 자동화 및 k6 성능·부하 검증 | `qa` |
 
 - 에픽이 없는 작업은 내용에 가장 가까운 레이블을 쓴다. (예: 화면 설계 AIS-32 → `design`)
 - 이 표에 없는 새 에픽이 생기면 레이블 후보를 제안하고 확인받은 뒤, 이 표에 추가한다.
