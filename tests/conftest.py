@@ -2,8 +2,13 @@
 
 import os
 
+from app.core.config import Settings
+
+# 테스트가 개발자 PC의 env 파일(infra .env, 레포 .env)에 영향받지 않게 env 파일을 읽지 않는다.
+# 설정은 아래 환경변수 기본값과 테스트 코드의 인자로만 정한다.
+Settings.model_config["env_file"] = None
+
 # DB_PASSWORD는 필수 설정이다. DB에 붙지 않는 테스트도 Settings()를 만들 수 있게 더미 값을 둔다.
-# 환경변수가 .env보다 우선하므로 테스트는 실제 비밀번호를 쓰지 않는다.
 # (통합 테스트는 Testcontainers 값을 Settings에 직접 넣는다)
 os.environ.setdefault("DB_PASSWORD", "unit-test-dummy")
 

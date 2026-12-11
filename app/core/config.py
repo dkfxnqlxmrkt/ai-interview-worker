@@ -6,12 +6,18 @@ from typing import Literal
 from pydantic import Field, SecretStr, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
+# 로컬 env 파일. 경로는 실행 디렉터리(레포 루트) 기준이다.
+# 뒤 파일이 앞 파일을 덮어쓰므로 레포 .env(있으면)가 infra .env보다 우선이고,
+# 실제 환경변수는 두 파일보다 우선이다. 없는 파일은 건너뛴다.
+# infra .env의 다른 레포 키(JWT_SECRET 등)는 extra="ignore"로 무시한다.
+ENV_FILES = ("../ai-interview-infra/.env", ".env")
+
 # 꼬리질문 타임아웃 뒤 MAIN 대체에 남겨 둘 최소 시간(요청 데드라인 기준)
 FOLLOW_UP_FALLBACK_MARGIN_SECONDS = 1.5
 
 
 class Settings(BaseSettings):
-    model_config = SettingsConfigDict(env_file=".env", env_file_encoding="utf-8", extra="ignore")
+    model_config = SettingsConfigDict(env_file=ENV_FILES, env_file_encoding="utf-8", extra="ignore")
 
     service_name: str = "ai-worker"
     log_level: str = "INFO"
