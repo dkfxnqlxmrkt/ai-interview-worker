@@ -29,23 +29,57 @@ docker build -t ai-interview-worker:local .
 | 키 | 컨테이너에서 |
 | --- | --- |
 | `DB_PASSWORD` | 필수 |
-| `DB_HOST` `DB_PORT` `DB_NAME` `DB_USER` | 기본값이 `localhost`라 bridge 네트워크에서는 DB 주소를 넣어야 한다 |
-| `KAFKA_BOOTSTRAP_SERVERS` | 브로커 주소. Kafka 없이 질문 API만 띄우려면 `KAFKA_CONSUMERS_ENABLED=false` |
+| `DB_HOST` `DB_PORT` `DB_NAME` `DB_USER` | 기본값이 `localhost`라 컨테이너에서는 DB 주소를 넣어야 한다(infra compose 네트워크에서는 `postgres`) |
+| `KAFKA_BOOTSTRAP_SERVERS` | 브로커 주소(infra compose 네트워크에서는 `kafka:29092`). Kafka 없이 질문 API만 띄우려면 `KAFKA_CONSUMERS_ENABLED=false` |
 | `LLM_PROVIDER` `OLLAMA_BASE_URL` `LLM_MODEL` | Ollama 주소. Ollama 없이 띄우려면 `LLM_PROVIDER=fake` |
 
-로컬 인프라(`ai-interview-infra` compose)에 붙일 때는 `--network host`를 쓴다. infra Kafka의 advertised listener가 `localhost:9092`라서 bridge 네트워크의 컨테이너는 브로커에 붙지 못한다. 비밀값은 infra `.env`를 `--env-file`로 넘긴다(Docker가 읽으며 이미지에는 들어가지 않는다).
+infra Kafka에는 리스너가 둘 있다: 호스트용 `localhost:9092`, compose 네트워크 컨테이너용 `kafka:29092`(AIS-55). 컨테이너로 띄운 worker는 `kafka:29092`를 쓴다.
+
+### infra compose `app` 프로필 (기본)
+
+infra 레포에서 띄운다. compose가 이 레포를 빌드하고, infra `.env`를 `env_file`로 넘기며, 컨테이너 안 주소(`DB_HOST=postgres`, `KAFKA_BOOTSTRAP_SERVERS=kafka:29092`, `OLLAMA_BASE_URL=http://host.docker.internal:11434`)를 덮어쓴다. 명령·서비스 구성의 원본은 infra `CLAUDE.md`와 `docker-compose.yml`이다.
 
 ```bash
-docker run --rm --network host \
+cd ../ai-interview-infra
+docker compose --profile app up -d --build                      # postgres·kafka + backend·worker
+LLM_PROVIDER=fake docker compose --profile app up -d --build    # Ollama 없이 (worker fake 모드)
+docker compose --profile app ps                                 # healthy 확인 (worker healthcheck: GET /health)
+```
+
+- worker는 호스트 `8000` 포트를 쓴다. 호스트에서 `uvicorn`을 이미 띄웠으면 먼저 끈다.
+- `LLM_PROVIDER`는 셸 변수 > infra `.env` > `ollama` 순서다.
+
+### 단독 `docker run`
+
+이 레포에서 만든 이미지를 infra compose 네트워크(`ai-interview-infra_default`, infra postgres·kafka가 떠 있어야 한다)에 붙인다. 비밀값은 infra `.env`를 `--env-file`로 넘긴다(Docker가 읽으며 이미지에는 들어가지 않는다). `-e`로 준 값이 `--env-file` 값보다 우선한다.
+
+```bash
+docker run --rm --network ai-interview-infra_default -p 8000:8000 \
   --env-file ../ai-interview-infra/.env \
-  -e OLLAMA_BASE_URL=http://localhost:11434 \
+  -e DB_HOST=postgres -e KAFKA_BOOTSTRAP_SERVERS=kafka:29092 \
+  -e LLM_PROVIDER=fake \
   ai-interview-worker:local
 ```
 
+- 네트워크 이름은 infra compose 프로젝트 이름(폴더 이름 `ai-interview-infra`) 기준이다. `docker network ls`로 확인한다.
 - DB 접속은 기동 시 fail fast다(`pool.open` 10초). DB가 없으면 임베딩 로드 전에 기동이 실패한다.
-- 호스트의 8000 포트가 이미 쓰이고 있으면 명령 뒤에 `uvicorn app.main:app --host 0.0.0.0 --port 8001`처럼 포트를 바꿔 넣는다.
+- 호스트의 8000 포트가 이미 쓰이고 있으면 `-p 8001:8000`처럼 호스트 쪽 포트만 바꾼다.
+
+### 컨테이너에서 호스트 Ollama 쓰기
+
+컨테이너의 `localhost`는 호스트가 아니다. 호스트 Ollama는 `host.docker.internal`로 부른다(compose `app` 프로필은 이미 이렇게 설정돼 있다). 단독 `docker run`에서는 위 명령의 `-e LLM_PROVIDER=fake` 대신 아래를 넣는다.
+
+```bash
+  --add-host host.docker.internal:host-gateway \
+  -e LLM_PROVIDER=ollama -e OLLAMA_BASE_URL=http://host.docker.internal:11434 \
+```
+
+- Ollama가 기본값(`127.0.0.1:11434`)에만 열려 있으면 컨테이너에서 닿지 않는다. 호스트 Ollama를 `OLLAMA_HOST=0.0.0.0:11434`로 띄워 열거나(외부 노출에 주의), 그렇게 하지 않으려면 `LLM_PROVIDER=fake`로 띄운다.
+- 닿는지 확인: `curl -s localhost:8000/health/llm`(LLM 접속 가능 여부, [e2e-llm-modes.md](e2e-llm-modes.md)).
 
 ## 측정값 (2026-12-12, 12코어 CPU, Docker 29.10)
+
+당시 조건으로 잰 값이다. 기동 시간은 AIS-55 이전 방식(`--network host`, 호스트 `localhost`의 DB·Kafka·Ollama)으로 쟀다.
 
 | 항목 | 값 |
 | --- | --- |
