@@ -1,6 +1,6 @@
 # CLAUDE.md
 
-AI 면접 시스템의 AI Worker(FastAPI) 레포지토리. Core API(Spring Boot)가 동기로 호출하는 질문 생성 API와, Kafka로 받는 채점·종합 리포트 생성을 담당한다. (멀티레포 구성: `ai-interview-backend`, `ai-interview-data-pipeline`, `ai-interview-infra`는 같은 상위 디렉터리에 있다)
+AI 면접 시스템의 AI Worker(FastAPI) 레포지토리. Core API(Spring Boot)가 동기로 호출하는 질문 생성 API와, Kafka로 받는 채점·종합 리포트 생성을 담당한다. 멀티레포 구성·의존 관계는 워크스페이스 `CLAUDE.md`(`../CLAUDE.md`) 참고.
 
 ## 역할
 
@@ -40,12 +40,45 @@ pytest -k <이름>                             # 단일 테스트
 ruff format . && ruff check --fix .         # 포맷·린트
 ```
 
-- 테스트 출력은 짧게 본다: 기본 `pytest -q --tb=short`, 실패 재확인은 `pytest -q --lf -x`, 범위를 아는 경우 파일·`-k`로 좁힌다. 통과한 테스트 로그나 긴 출력은 `| tail -30` 등으로 자른다. (`-s`, `-v`, `--log-cli-level`은 원인 분석에 필요할 때만)
+- `-s`, `-v`, `--log-cli-level`은 원인 분석에 필요할 때만 쓴다.
 - 통합 테스트는 Docker가 실행 중이어야 한다. (Testcontainers가 `pgvector/pgvector:pg17`·`apache/kafka:3.8.0`을 띄운다 — backend와 같은 이미지)
 - 통합 테스트 DB 스키마는 backend의 Flyway SQL(`../ai-interview-backend/src/main/resources/db/migration/V*.sql`)을 순서대로 적용해 만든다. 스키마를 직접 정의하지 않는다.
 - 단위 테스트에서 LLM·임베딩 모델은 가짜 구현(fake)으로 바꾼다. 실제 LLM을 호출하는 테스트는 기본 실행에서 빼고 마커로 분리한다.
 - 로컬 실행 환경변수는 아래 "환경변수" 절을 참고한다. 앱은 로컬 실행 편의를 위해 `.env`를 읽지만, Claude는 `.env`를 읽지 않고(권한 규칙으로 차단) 커밋하지 않는다.
 - 로컬 LLM: `ollama pull qwen2.5:3b` 후 `ollama serve`. Ollama 없이 띄우려면 `LLM_PROVIDER=fake`.
+
+## 검증 명령
+
+커밋·PR 전에 돌린다. venv가 활성화돼 있지 않으면 `.venv/bin/` 접두어를 붙인다.
+
+```bash
+ruff format --check . && ruff check .   # 포맷 검사·린트 (타입 검사·빌드 단계는 없다)
+pytest                                  # 전체 테스트 (llm 마커 제외, 통합 테스트는 Docker 필요)
+pytest tests/unit                       # Docker가 없을 때: 단위 테스트만
+```
+
+- Python 코드 변경이 없으면(문서·`.claude/` 설정만) `ruff check .`만 돌린다.
+- 통합 테스트는 Docker가 실행 중이어야 한다. Docker 없이 단위 테스트만 돌렸으면 PR 본문에 그렇게 적는다.
+- 테스트 출력은 짧게 본다: 기본 `pytest -q --tb=short`, 실패 재확인은 `pytest -q --lf -x`, 범위를 아는 경우 파일·`-k`로 좁힌다. 통과한 테스트 로그나 긴 출력은 `| tail -30` 등으로 자른다.
+
+## 커밋 규칙
+
+- 스테이징 제외: `.env*`(`.env.example` 제외), `.venv/`, `__pycache__/`, `.pytest_cache/`, `.ruff_cache/`
+- 같은 커밋에 둘 것
+  - 새 의존성(`pyproject.toml`)과 그것을 처음 쓰는 코드
+  - 프롬프트 템플릿과 그 출력 파싱 코드(`app/llm/`)
+- scope: `app/` 하위 패키지명(`api`, `rag`, `llm`, `consumer`, `scoring`, `db`)이나 영역(`config`, `logging`, `deps`, `claude`)
+
+## PR 확인 사항
+
+- 리뷰어 주의 항목(`.claude/aic.json`의 `reviewFlags`)에 걸리면 본문 "주요 변경 사항"에 아래를 적는다.
+  - 내부 API `/ai/v1/*`(`app/api/`): 요청·응답 필드 변경 여부, backend 대응 필요 여부. 호환되지 않으면 `BREAKING CHANGE`
+  - Kafka(`app/consumers/`): 토픽·헤더·본문·재시도/DLQ 변경 여부
+  - DB 쓰기(`app/db/`): contracts.md 3장 Worker 쓰기 책임 범위 안인지
+  - LLM·임베딩(`app/llm/`, `app/rag/`): 프롬프트·모델·타임아웃 변경과 그 근거(측정값)
+  - 설정·의존성: 새 환경변수(`.claude/references/env.md` 갱신 여부), 추가·변경한 패키지
+- 계약(API·Kafka·DB 쓰기)에 닿는 변경은 PR 전에 `contract-reviewer` 서브에이전트로 검토하고, 지적을 반영한다. 구현은 이 세션이 직접 한다.
+- 본문 "테스트 및 검증 결과" 형식: "`ruff` 통과, `pytest` 통과 (n passed, n skipped)". 단위만 돌렸거나 실패가 있으면 그대로 적는다. contract-reviewer를 돌렸으면 결과를 한 줄로 적는다.
 
 ## 환경변수
 
@@ -100,29 +133,14 @@ tests/unit/  tests/integration/
 - 답변 원문·LLM 프롬프트 전문·개인정보를 INFO 로그에 남기지 않는다. 필요하면 길이·ID만 남긴다.
 - API Key·비밀번호는 환경변수로 주입한다. Claude는 `.env`를 읽지 않고, `.env`는 커밋하지 않는다.
 
-## 언어
-
-- 응답·질문(AskUserQuestion 포함)·결과 보고는 한국어로 한다. 사용자 메시지가 슬래시 명령뿐이어도 같다.
-- 코드 식별자·명령어·파일 경로·로그 원문은 그대로 둔다.
-
-## 서브에이전트 작업 방식
-
-메인 세션은 **조율자**다. 구현·테스트·리뷰는 서브에이전트(`rag-llm-engineer`, `kafka-consumer-engineer`, `test-engineer`, `contract-reviewer`)에 맡기고 결과를 확인·통합한다. 흐름과 위임 규칙은 `/implement AIS-n` 스킬에 있다.
-
-- 작은 수정(한두 파일, 계약 무관)은 위임하지 않고 메인 세션이 직접 한다.
-- 서브에이전트의 보고를 그대로 믿지 않는다. 테스트 통과 주장은 메인 세션이 `pytest`로 다시 확인한다.
-- 서브에이전트는 커밋·푸시·Jira 변경을 하지 않는다.
-
 ## Git 워크플로
 
 Git 규칙(브랜치·커밋·PR)은 [CONTRIBUTING.md](CONTRIBUTING.md)에 있다. 브랜치 생성·커밋·PR·병합 작업을 할 때만 읽는다. 규칙 원본은 Confluence다.
 
-- 작업 사이클 스킬: `/start AIS-n` → `/implement AIS-n`(서브에이전트 구현) → `/commit` → `/pr` → `/finish`
-- `main`, `develop`에 직접 커밋하지 않는다. `--no-verify`로 훅을 우회하지 않는다.
+- 작업 사이클(공통 플러그인 `aic`): `/aic:start AIS-n` → 구현 → `/aic:commit` → `/aic:pr` → `/aic:finish`
 - Python 파일을 수정하면 PostToolUse 훅이 해당 파일에 `ruff format`·`ruff check --fix`를 적용한다. 훅이 남은 린트 오류를 보고하면 그 위치를 고친다.
 - 훅이 파일을 다시 쓰므로, 같은 파일을 이어서 수정할 때는 최신 내용을 다시 읽고 수정한다.
 
 ## 이슈 관리
 
-- Jira 프로젝트 / Confluence 스페이스: **AIS (AI 면접 시스템)** 만 참고한다.
 - 이 레포의 에픽은 AIS-13(개인 레이블 `ai-worker`), 하위 작업 AIS-21(FastAPI·RAG·LLM Adapter) → AIS-22(Kafka Consumer·DLQ·레이스 가드). 계약·통합 테스트는 AIS-31.

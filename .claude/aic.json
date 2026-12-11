@@ -1,0 +1,32 @@
+{
+  "reviewFlags": [
+    {
+      "title": "내부 API 계약 (/ai/v1 요청·응답 변경 확인)",
+      "pattern": "^app/api/"
+    },
+    {
+      "title": "Kafka (토픽·헤더·본문·재시도/DLQ 변경 확인)",
+      "pattern": "^app/consumers/"
+    },
+    {
+      "title": "DB 쓰기 (Worker 쓰기 책임 범위 확인)",
+      "pattern": "^app/db/"
+    },
+    {
+      "title": "LLM·임베딩 (프롬프트·모델·타임아웃)",
+      "pattern": "^app/(llm|rag)/"
+    },
+    {
+      "title": "설정 (새 환경변수 확인)",
+      "pattern": "^(app/core/(config|settings)[^/]*\\.py|\\.env\\.example)$"
+    },
+    {
+      "title": "빌드·의존성",
+      "pattern": "^(pyproject\\.toml|requirements[^/]*\\.txt|uv\\.lock|Dockerfile|Jenkinsfile)$"
+    },
+    {
+      "title": "스키마·DDL (이 레포에 있으면 안 됨)",
+      "pattern": "(\\.sql$|/migrations?/|^alembic)"
+    }
+  ]
+}
