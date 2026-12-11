@@ -40,6 +40,7 @@ from app.consumers.handlers import DeadLetterReason, EventHandler
 from app.consumers.producer import EventPublisher
 from app.consumers.records import IncomingRecord, build_dlq_record, header_value, peek_ids
 from app.consumers.retry import RetryPolicy, budget_remaining, should_dead_letter
+from app.core.deadline import bind_processing_deadline
 from app.core.trace import bind_trace_id
 
 logger = logging.getLogger(__name__)
@@ -111,6 +112,14 @@ class MessageProcessor:
         self, record: IncomingRecord, envelope: EventEnvelope[Any], extra: dict
     ) -> Disposition:
         started = self._clock()
+        # LLM 선점 판단용 처리 데드라인(app/core/deadline.py). 재시도 전체에 같은 값을 쓴다
+        deadline = None if math.isinf(self._budget) else started + self._budget
+        with bind_processing_deadline(deadline):
+            return await self._attempt_loop(record, envelope, extra, started)
+
+    async def _attempt_loop(
+        self, record: IncomingRecord, envelope: EventEnvelope[Any], extra: dict, started: float
+    ) -> Disposition:
         retries = 0
         while True:
             remaining = budget_remaining(self._budget, started, self._clock())

@@ -41,6 +41,7 @@ from app.consumers.events import (
     ReportGeneratedPayload,
     ReportStatus,
 )
+from app.core.deadline import bind_reservation
 from app.db.interview_repository import (
     NewReport,
     PgInterviewRepository,
@@ -49,6 +50,7 @@ from app.db.interview_repository import (
     SessionRow,
 )
 from app.llm.base import LLMAdapter
+from app.llm.ollama import DEFAULT_EVALUATION_TIMEOUT_SECONDS, DEFAULT_REPORT_TIMEOUT_SECONDS
 from app.llm.priority import SessionGate
 from app.scoring.answer_service import tag_counts, to_analysis_values
 from app.scoring.policy import (
@@ -111,7 +113,13 @@ class ReportService:
         clock: Clock = time.monotonic,
         sleep: Sleep = asyncio.sleep,
         session_gate: SessionGate | None = None,
+        evaluation_timeout_seconds: float = DEFAULT_EVALUATION_TIMEOUT_SECONDS,
+        report_timeout_seconds: float = DEFAULT_REPORT_TIMEOUT_SECONDS,
     ) -> None:
+        """`evaluation_timeout_seconds`·`report_timeout_seconds`는 LLM 선점 예약 시간 계산용
+        (`LLM_EVALUATION_TIMEOUT_SECONDS`·`LLM_REPORT_TIMEOUT_SECONDS`, app/core/deadline.py)."""
+        self._evaluation_timeout = evaluation_timeout_seconds
+        self._report_timeout = report_timeout_seconds
         self._repo = repository
         self._llm = llm
         self._session_gate = session_gate
@@ -214,8 +222,12 @@ class ReportService:
                 "scoring remaining answers directly",
                 extra={**log_extra, "qaLogIds": [item.idx for item in targets]},
             )
-            for item in targets:
-                await self._score_directly(item, log_extra)
+            for index, item in enumerate(targets):
+                # 이 채점 뒤에 남은 문항 채점 + 리포트 시간을 예약해 선점이 예산을 넘기지 않게 한다
+                remaining = len(targets) - index - 1
+                reserved = remaining * self._evaluation_timeout + self._report_timeout
+                with bind_reservation(reserved, calls=remaining + 1):  # 남은 채점 + 리포트
+                    await self._score_directly(item, log_extra)
             items = await self._repo.list_session_qa_logs(session.idx)
 
         # 5. 리포트 입력 — 채점 안 된 문항이 남으면 만들지 않고 재시도한다
@@ -243,7 +255,8 @@ class ReportService:
         logger.info(
             "report generation started", extra={**log_extra, "itemCount": len(request.items)}
         )
-        result = await self._llm.generate_report(request)
+        with bind_reservation(0.0, calls=0):  # 마지막 LLM 호출. 뒤에 예약할 작업이 없다
+            result = await self._llm.generate_report(request)
         return NewReport(
             session_idx=session.idx,
             total_score=total_score,

@@ -15,6 +15,38 @@ CPU Ollama는 요청을 하나씩 처리하고 처리 중인 요청을 선점할
   경로(finally)에서도 await 없이 카운트를 복구할 수 있다.
 - 로그에는 작업 이름과 대기 시간만 남긴다. (프롬프트·답변·LLM 원문 금지)
 
+꼬리질문 선점(AIS-51):
+- 시작 전 양보만으로는 이미 실행 중인 채점(22~37s)·리포트(약 70s)가 Ollama를 끝까지 잡아
+  뒤에 온 꼬리질문이 타임아웃으로 MAIN 대체된다. 그래서 `generate_follow_up`이 시작되면
+  실행 중인 background inner 호출(Task)을 `cancel()`한다. httpx 요청이 끊기면 Ollama는 생성을
+  멈춘다. 꼬리질문끼리는 취소하지 않는다(취소 대상은 background 실행 목록뿐).
+- 선점은 실패가 아니라 양보다. 호출자에게 예외를 올리지 않고, 세마포어를 쥔 채 다시 차례
+  (`_wait_for_turn`, interactive 종료 + quiet. 고정 delay는 첫 시도만)를 기다린 뒤 같은 요청을
+  처음부터 다시 실행한다. 그래서 동시 N건 의미가 유지된다.
+- 선점 취소와 바깥 취소(Consumer 종료·처리 예산 초과)를 구분한다. inner를 별도 Task로 돌리고
+  `asyncio.wait`로 기다리므로, inner가 취소돼도 바깥 Task에는 CancelledError가 오지 않는다.
+  선점은 `_BackgroundRun.preempted` 표시 + `task.cancelled()`로만 판단한다. 바깥 Task가 취소되면
+  `asyncio.wait`에서 CancelledError가 나므로 inner를 취소·정리한 뒤 그대로 다시 던진다
+  (바깥 `asyncio.timeout`이 처리 예산 초과를 TimeoutError로 바꿀 수 있게 uncancel하지 않는다).
+- per-call LLM 타임아웃(채점 60s·리포트 120s)은 inner(OllamaAdapter) 안의 `asyncio.timeout`이라
+  시도마다 새로 잰다. 버린 실행·대기 시간은 다음 시도의 타임아웃을 소모하지 않는다. 선점 취소는
+  타임아웃이 만료되기 전 취소라 `asyncio.timeout`이 TimeoutError로 바꾸지 않고, OllamaAdapter는
+  CancelledError를 감싸지 않으므로 LLMTimeoutError·LLMUnavailableError로 둔갑하지 않는다.
+- 예산 기반 선점(기아·예산 초과 방지): Kafka 메시지 처리 데드라인(`app/core/deadline.py`,
+  `MessageProcessor`가 바인딩)이 있으면, 남은 예산에서 뒤에 이어질 작업의 예약 시간
+  (`ReportService`가 바인딩한 뒤 호출들의 타임아웃 합 + 뒤 호출 수 × 호출당 대기 상한
+  `delay + background_max_wait_seconds`)을 뺀 값이 재실행 비용 상한(`_rerun_cost_seconds`)
+  이상인 실행만 선점한다. 부족하면 선점하지 않고 끝까지 실행한다(그 사이 꼬리질문은 기존처럼
+  타임아웃 시 MAIN 대체). 리포트는 대체 경로가 없어 선점 때문에 예산(480s)을 넘기면 세션이
+  FAILED가 되므로, 꼬리질문 1건 MAIN 대체보다 손해가 크다. 예산 보장은 이 데드라인 검사가 한다.
+  데드라인·예약 시간은 inner Task를 만들 때(=실행 기록 생성 시) 읽는다.
+- 보조 안전장치: 호출 1건당 선점은 `max_preemptions`회까지(데드라인 없는 컨텍스트에서는 이것만
+  적용). 0이면 선점을 끄고 기존 동작과 같다(fake provider).
+- 선점 로그는 INFO(`llmOperation`, `llmPreemptCount` 누적 횟수, `llmDiscardedMs` 버린 실행 시간).
+  예산 부족으로 선점을 건너뛰면 실행당 1회 INFO(`llmRemainingBudgetMs`, `llmReservedMs`,
+  `llmReservedCalls`, `llmRerunCostMs`),
+  횟수 상한 때문에 건너뛰면 실행당 1회 WARNING을 남긴다.
+
 세션 게이트(`SessionGate`, answer.submitted 채점 경로 전용):
 - 고정 delay만으로는 사용자가 답변 제출 뒤 delay보다 늦게 다음 질문을 요청할 때 채점이 먼저
   Ollama를 잡는다(실측: 꼬리질문 4건 모두 8s 타임아웃 → MAIN 대체). 그래서 답변 채점은
@@ -43,6 +75,7 @@ from dataclasses import dataclass
 from enum import StrEnum
 from typing import Any, Protocol, TypeVar
 
+from app.core.deadline import get_processing_deadline, get_reservation
 from app.llm.base import (
     AnswerEvaluation,
     AnswerEvaluationRequest,
@@ -63,6 +96,13 @@ DEFAULT_BACKGROUND_MAX_WAIT_SECONDS = 60.0
 DEFAULT_SESSION_WAIT_SECONDS = 30.0
 # 세션 기록 보관 시간. 이보다 오래 갱신이 없는 세션은 다음 기록 때 지운다
 DEFAULT_SESSION_RETENTION_SECONDS = 30 * 60.0
+# background 호출 1건이 꼬리질문에 선점될 수 있는 최대 횟수 (`LLM_BACKGROUND_MAX_PREEMPTIONS`).
+# 보조 안전장치다. 처리 예산 보장은 데드라인 검사(`_rerun_cost_seconds`)가 한다
+DEFAULT_MAX_PREEMPTIONS = 3
+# 재실행 비용 계산용 타임아웃 기본값. Settings 기본값과 같다(factory가 실제 설정값을 넘긴다)
+DEFAULT_FOLLOW_UP_TIMEOUT_SECONDS = 11.0
+DEFAULT_EVALUATION_TIMEOUT_SECONDS = 60.0
+DEFAULT_REPORT_TIMEOUT_SECONDS = 120.0
 
 T = TypeVar("T")
 
@@ -100,6 +140,28 @@ class _SessionState:
     finished: bool = False
 
 
+@dataclass(eq=False)
+class _BackgroundRun:
+    """실행 중인 background inner 호출 1건(시도 1회). 꼬리질문이 선점할 때 찾는다."""
+
+    operation: str
+    task: asyncio.Task[Any]
+    started_at: float  # 단조 시계. 버린 실행 시간 계산용
+    preemptible: bool  # 선점 횟수 상한에 도달한 시도는 False (끝까지 실행)
+    deadline: float | None  # 메시지 처리 데드라인(단조 시계). Consumer 밖이면 None
+    reserved: float  # 이 호출 뒤에 이어질 작업의 예약 시간(초). 선점 판단 때 남은 예산에서 뺀다
+    reserved_calls: int  # 예약에 포함된 뒤 호출 수 (로그용)
+    rerun_cost: float  # 이 실행을 선점하면 재실행이 끝날 때까지 걸릴 수 있는 최대 시간(초)
+    preempted: bool = False
+    skip_logged: bool = False  # 선점을 건너뛴 로그는 실행당 1회만
+
+
+def _consume_result(task: asyncio.Task[Any]) -> None:
+    """바깥 취소로 결과를 읽지 않고 버린 inner Task의 예외를 읽어 경고 로그를 막는다."""
+    if not task.cancelled():
+        task.exception()
+
+
 class PriorityLLMAdapter:
     """`LLMAdapter`를 감싸 꼬리질문을 우선하는 어댑터. 프로세스에서 하나만 만들어 공유한다."""
 
@@ -113,11 +175,24 @@ class PriorityLLMAdapter:
         background_max_wait_seconds: float = DEFAULT_BACKGROUND_MAX_WAIT_SECONDS,
         session_wait_seconds: float = DEFAULT_SESSION_WAIT_SECONDS,
         session_retention_seconds: float = DEFAULT_SESSION_RETENTION_SECONDS,
+        max_preemptions: int = DEFAULT_MAX_PREEMPTIONS,
+        follow_up_timeout_seconds: float = DEFAULT_FOLLOW_UP_TIMEOUT_SECONDS,
+        evaluation_timeout_seconds: float = DEFAULT_EVALUATION_TIMEOUT_SECONDS,
+        report_timeout_seconds: float = DEFAULT_REPORT_TIMEOUT_SECONDS,
         clock: Clock = time.monotonic,
         sleep: Sleep = asyncio.sleep,
     ) -> None:
         if background_concurrency < 1:
             raise ValueError("background_concurrency는 1 이상이어야 한다")
+        if max_preemptions < 0:
+            raise ValueError("max_preemptions는 0 이상이어야 한다")
+        self._max_preemptions = max_preemptions
+        self._follow_up_timeout_seconds = follow_up_timeout_seconds
+        self._operation_timeouts = {
+            "evaluate_answer": evaluation_timeout_seconds,
+            "generate_report": report_timeout_seconds,
+        }
+        self._background_runs: set[_BackgroundRun] = set()
         self._inner = inner
         self._background_delay_seconds = background_delay_seconds
         self._background_quiet_seconds = background_quiet_seconds
@@ -147,8 +222,14 @@ class PriorityLLMAdapter:
 
     # --- interactive ---
 
+    @property
+    def background_running(self) -> int:
+        """실행 중인 background inner 호출 수 (테스트·진단용)."""
+        return len(self._background_runs)
+
     async def generate_follow_up(self, request: FollowUpRequest) -> FollowUpQuestion:
         self._interactive_in_flight += 1
+        self._preempt_background()
         self._notify()
         try:
             return await self._inner.generate_follow_up(request)
@@ -263,16 +344,148 @@ class PriorityLLMAdapter:
     async def _run_background(
         self, operation: str, call: Callable[[], Awaitable[T]], *, apply_delay: bool = True
     ) -> T:
-        entered = self._clock()
+        # 첫 시도는 세마포어 대기부터, 재실행은 선점된 실행이 끝난 시점부터 잰다
+        # (llmQueueWaitMs에 버린 실행 시간이 섞이지 않게)
+        attempt_entered = self._clock()
+        preemptions = 0
         async with self._background_semaphore:
-            starved = await self._wait_for_turn(apply_delay=apply_delay)
-            wait_ms = round((self._clock() - entered) * 1000)
-            extra = {"llmOperation": operation, "llmQueueWaitMs": wait_ms}
-            if starved:
-                logger.warning("LLM 백그라운드 대기 상한 도달, 꼬리질문과 겹쳐 시작", extra=extra)
-            else:
-                logger.info("LLM 백그라운드 호출 시작", extra=extra)
+            while True:
+                # 고정 delay는 첫 시도만. 선점 뒤에는 꼬리질문 종료 + quiet만 기다린다
+                starved = await self._wait_for_turn(apply_delay=apply_delay and preemptions == 0)
+                wait_ms = round((self._clock() - attempt_entered) * 1000)
+                extra: dict[str, Any] = {"llmOperation": operation, "llmQueueWaitMs": wait_ms}
+                if preemptions:
+                    extra["llmPreemptCount"] = preemptions
+                if starved:
+                    logger.warning(
+                        "LLM 백그라운드 대기 상한 도달, 꼬리질문과 겹쳐 시작", extra=extra
+                    )
+                else:
+                    logger.info("LLM 백그라운드 호출 시작", extra=extra)
+                run = await self._run_once(
+                    operation, call, preemptible=preemptions < self._max_preemptions
+                )
+                if not (run.preempted and run.task.cancelled()):
+                    return run.task.result()
+                preemptions += 1
+                attempt_entered = self._clock()
+                logger.info(
+                    "LLM 백그라운드 호출 선점됨, 꼬리질문 뒤 다시 실행",
+                    extra={
+                        "llmOperation": operation,
+                        "llmPreemptCount": preemptions,
+                        "llmDiscardedMs": round((attempt_entered - run.started_at) * 1000),
+                    },
+                )
+
+    async def _run_once(
+        self, operation: str, call: Callable[[], Awaitable[T]], *, preemptible: bool
+    ) -> _BackgroundRun:
+        """inner 호출 1회를 Task로 돌려 끝날 때까지 기다린다. 끝난 실행 기록을 반환한다.
+
+        inner Task가 (선점으로) 취소돼도 여기서는 예외가 나지 않는다(`asyncio.wait`).
+        바깥 Task가 취소되면 inner를 취소하고 끝나길 기다린 뒤 CancelledError를 다시 던진다.
+        """
+
+        async def invoke() -> T:
             return await call()
+
+        # 데드라인은 Task 생성 시 복사되는 컨텍스트와 같은 값을 여기서 읽는다
+        deadline = get_processing_deadline()
+        reservation = get_reservation()
+        # 뒤 호출들의 타임아웃 합 + 호출마다 시작 전 대기 상한(delay + 차례 대기 상한)
+        reserved = reservation.seconds + reservation.calls * self._per_call_wait_cap_seconds
+        task = asyncio.create_task(invoke())  # contextvars(traceId·데드라인)는 복사된다
+        task.add_done_callback(_consume_result)
+        run = _BackgroundRun(
+            operation,
+            task,
+            self._clock(),
+            preemptible,
+            deadline=deadline,
+            reserved=reserved,
+            reserved_calls=reservation.calls,
+            rerun_cost=self._rerun_cost_seconds(operation),
+        )
+        self._background_runs.add(run)
+        try:
+            await asyncio.wait({task})
+        except asyncio.CancelledError:
+            task.cancel()
+            # inner 정리를 기다린다. 이 대기 중 다시 취소돼도 inner는 이미 취소 요청됐다
+            await asyncio.wait({task})
+            raise
+        finally:
+            self._background_runs.discard(run)
+        return run
+
+    @property
+    def _per_call_wait_cap_seconds(self) -> float:
+        """background 호출 1건의 시작 전 대기 상한(초) = delay + 차례 대기 상한 (기본 3 + 60).
+
+        `_wait_for_turn`은 delay를 차례 대기 상한 안에서 기다리므로 실제 상한은 더 작다(여유분).
+        """
+        return self._background_delay_seconds + self._background_max_wait_seconds
+
+    def _rerun_cost_seconds(self, operation: str) -> float:
+        """선점 시점부터 재실행이 끝날 때까지 걸릴 수 있는 최대 시간(초). 최악 기준으로 더한다.
+
+        = 지금 시작한 꼬리질문이 끝날 때까지(꼬리질문 타임아웃 `LLM_TIMEOUT_SECONDS`)
+        + 그 뒤 quiet(`LLM_BACKGROUND_QUIET_SECONDS`)
+        + 차례 대기 상한(`background_max_wait_seconds`, 다른 세션 꼬리질문이 이어질 때 최대)
+        + 재실행 자체(작업별 per-call 타임아웃: 채점 60s·리포트 120s)
+        기본값: 채점 11 + 5 + 60 + 60 = 136s, 리포트 11 + 5 + 60 + 120 = 196s.
+        차례 대기 상한은 꼬리질문·quiet 대기를 이미 포함하므로 앞의 두 항은 여유분이다.
+        """
+        call_timeout = self._operation_timeouts.get(
+            operation, max(self._operation_timeouts.values())
+        )
+        return (
+            self._follow_up_timeout_seconds
+            + self._background_quiet_seconds
+            + self._background_max_wait_seconds
+            + call_timeout
+        )
+
+    def _preempt_background(self) -> None:
+        """꼬리질문 시작: 실행 중인 background inner 호출을 취소한다.
+
+        선점하지 않는 실행: 횟수 상한 도달(`preemptible=False`), `데드라인 - 지금 - 예약 시간`이
+        재실행 비용 상한보다 작은 실행. 건너뛴 사유 로그는 실행당 1회만 남긴다.
+        """
+        if self._max_preemptions == 0:  # 선점 끔(fake provider). 로그도 남기지 않는다
+            return
+        now = self._clock()
+        for run in self._background_runs:
+            if run.preempted or run.task.done():
+                continue
+            if not run.preemptible:
+                if not run.skip_logged:
+                    run.skip_logged = True
+                    logger.warning(
+                        "LLM 백그라운드 선점 상한 도달, 꼬리질문과 겹쳐 실행",
+                        extra={
+                            "llmOperation": run.operation,
+                            "llmMaxPreemptions": self._max_preemptions,
+                        },
+                    )
+                continue
+            if run.deadline is not None and run.deadline - now - run.reserved < run.rerun_cost:
+                if not run.skip_logged:
+                    run.skip_logged = True
+                    logger.info(
+                        "LLM 백그라운드 처리 예산 부족, 선점하지 않고 끝까지 실행",
+                        extra={
+                            "llmOperation": run.operation,
+                            "llmRemainingBudgetMs": round((run.deadline - now) * 1000),
+                            "llmReservedMs": round(run.reserved * 1000),
+                            "llmReservedCalls": run.reserved_calls,
+                            "llmRerunCostMs": round(run.rerun_cost * 1000),
+                        },
+                    )
+                continue
+            # cancel()이 False면 이미 끝난 Task다. 그 결과는 그대로 쓴다
+            run.preempted = run.task.cancel()
 
     async def _wait_for_turn(self, *, apply_delay: bool = True) -> bool:
         """호출 차례를 기다린다. 상한에 걸려 진행하면 True."""

@@ -212,6 +212,8 @@ def build_kafka_runtime(
             pending_wait_seconds=settings.report_pending_wait_seconds,
             pending_poll_seconds=settings.report_pending_poll_seconds,
             session_gate=session_gate,
+            evaluation_timeout_seconds=settings.llm_evaluation_timeout_seconds,
+            report_timeout_seconds=settings.llm_report_timeout_seconds,
         ),
         answer_group=answer_group,
         report_group=report_group,

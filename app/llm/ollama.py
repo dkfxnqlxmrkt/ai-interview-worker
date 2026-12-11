@@ -10,6 +10,7 @@
 - 로그에는 소요 시간·모델·결과 유형만 남긴다. (프롬프트·답변·LLM 원문 금지)
 - `LLMError`가 아닌 예외(잘못된 URL, 닫힌 클라이언트 등)도 `LLMUnavailableError`로 감싸
   호출부가 대체 동작(MAIN)을 하게 한다. `asyncio.CancelledError`는 감싸지 않고 그대로 전파한다.
+  (꼬리질문 선점으로 채점·리포트가 취소돼도 LLMError가 되지 않는다. 취소 로그는 INFO)
 """
 
 import asyncio
@@ -54,6 +55,14 @@ DEFAULT_WARM_UP_TIMEOUT_SECONDS = 60.0
 # 잘리면 JSON이 깨져 LLMResponseParseError → MAIN 대체가 된다.
 # 채점·리포트(비동기)에는 걸지 않는다(출력이 길고 잘리면 JSON 파싱이 실패한다).
 FOLLOW_UP_NUM_PREDICT = 128
+# 프롬프트 처리 묶음 크기. Ollama는 요청이 취소돼도 처리 중인 묶음을 마친 뒤에야 멈춘다.
+# 기본 512면 선점(AIS-51)·타임아웃 뒤에도 Ollama가 10초 넘게 붙잡혀 있다.
+# 실측(2026-12-11, qwen2.5:3b, CPU, 약 1100토큰 프롬프트):
+#   512 → 처리 29 tok/s, 취소 뒤 짧은 요청 9.8~13.3s
+#   64  → 처리 39 tok/s, 취소 뒤 짧은 요청 3.4s (CPU는 작은 묶음이 오히려 빠르다)
+# 러너 옵션이라 요청마다 값이 다르면 Ollama가 모델을 다시 올린다.
+# 그래서 모든 호출(워밍업 포함)에 같은 값을 건다.
+NUM_BATCH = 64
 # 워밍업은 실제 꼬리질문 프롬프트를 1토큰만 생성시킨다. (시스템 프롬프트 처리·런타임 초기화)
 _WARM_UP_NUM_PREDICT = 1
 _WARM_UP_REQUEST = FollowUpRequest(
@@ -178,7 +187,7 @@ class OllamaAdapter:
         num_predict: int | None = None,
     ) -> dict:
         """`num_predict`가 None이면 options에 넣지 않는다(Ollama 기본값, 상한 없음)."""
-        options: dict[str, Any] = {"temperature": self._temperature}
+        options: dict[str, Any] = {"temperature": self._temperature, "num_batch": NUM_BATCH}
         if num_predict is not None:
             options["num_predict"] = num_predict
         payload: dict[str, Any] = {
@@ -237,9 +246,15 @@ class OllamaAdapter:
             ) from None
         finally:
             elapsed_ms = round((time.perf_counter() - started) * 1000)
-            log = logger.info if outcome == "success" else logger.warning
+            # 취소(꼬리질문 선점·요청 데드라인·종료)는 실패가 아니다. 사유는 취소한 쪽이 남긴다
+            if outcome == "success":
+                log, message = logger.info, "LLM 호출 완료"
+            elif outcome == "cancelled":
+                log, message = logger.info, "LLM 호출 취소"
+            else:
+                log, message = logger.warning, "LLM 호출 실패"
             log(
-                "LLM 호출 완료" if outcome == "success" else "LLM 호출 실패",
+                message,
                 extra={
                     "llmProvider": "ollama",
                     "llmModel": self._model,

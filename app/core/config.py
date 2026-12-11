@@ -62,6 +62,12 @@ class Settings(BaseSettings):
     llm_background_delay_seconds: float = Field(default=3.0, ge=0)
     llm_background_quiet_seconds: float = Field(default=5.0, ge=0)
     llm_background_session_wait_seconds: float = Field(default=30.0, ge=0)
+    # 꼬리질문 선점(AIS-51): 꼬리질문이 시작되면 실행 중인 채점·리포트 호출을 취소하고
+    # 꼬리질문 뒤 처음부터 다시 실행한다. 처리 예산 보장은 데드라인 검사가 한다(메시지 처리
+    # 데드라인까지 남은 예산에서 남은 작업 예약 시간을 뺀 값이 재실행 비용 상한보다 작으면
+    # 선점하지 않음, app/llm/priority.py·app/core/deadline.py).
+    # 이 값은 보조 안전장치: 호출 1건당 이 횟수까지 선점되면 끝까지 실행한다. 0이면 선점하지 않는다
+    llm_background_max_preemptions: int = Field(default=3, ge=0)
 
     # 동기 질문 API 요청 전체 데드라인. Core API 응답 타임아웃(15초)보다 짧아야 한다
     request_deadline_seconds: float = Field(default=13.0, gt=0, lt=15)
