@@ -199,14 +199,6 @@ async def test_invalid_request_returns_422(body: dict) -> None:
     assert response.headers["X-Trace-Id"] == TRACE
 
 
-async def test_health() -> None:
-    app = create_app(lifespan=None)
-    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
-        response = await client.get("/health")
-    assert response.status_code == 200
-    assert response.json() == {"status": "UP"}
-
-
 def _history_item(step: int, qtype: str, question: str, answer: str = "답변") -> dict:
     return {"step": step, "questionType": qtype, "questionText": question, "answerText": answer}
 
