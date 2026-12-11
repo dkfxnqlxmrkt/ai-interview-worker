@@ -8,6 +8,7 @@
 - 레포 `.env`는 infra 값을 이 레포에서만 덮어쓸 때만 만든다. 이 레포에 `.env.example`은 두지 않는다.
 - 우선순위: 실제 환경변수 > 레포 `.env` > infra `.env` > 기본값. 키는 대소문자를 가리지 않는다.
 - 경로는 실행 디렉터리 기준이다(`ENV_FILES`). 레포 루트에서 `uvicorn`을 실행한다. 파일이 없으면 건너뛰고 환경변수만 쓴다.
+- 컨테이너 이미지에는 env 파일이 없다. 환경변수로만 넣는다(`docs/docker.md`). 이미지가 `HF_HOME=/opt/hf`, `HF_HUB_OFFLINE=1`, `TRANSFORMERS_OFFLINE=1`을 설정한다(앱 설정 키가 아니다).
 - 테스트는 env 파일을 읽지 않는다(`tests/conftest.py`가 `env_file`을 끈다). 우선순위는 `tests/unit/test_core_config.py`가 가짜 파일로 검증한다.
 
 ## 키

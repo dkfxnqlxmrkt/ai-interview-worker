@@ -39,6 +39,7 @@ pytest -m integration                       # Testcontainers 통합 테스트만
 pytest -m llm                               # 실제 Ollama 호출 테스트 (Ollama 실행 필요)
 pytest -k <이름>                             # 단일 테스트
 ruff format . && ruff check --fix .         # 포맷·린트
+docker build -t ai-interview-worker:local . # 컨테이너 이미지 (실행·환경변수·측정값: docs/docker.md)
 ```
 
 - `-s`, `-v`, `--log-cli-level`은 원인 분석에 필요할 때만 쓴다.
@@ -100,7 +101,8 @@ app/
   db/                # 커넥션 풀(pool.py), 리포지토리(Worker 쓰기 책임 범위만)
   core/              # 설정(pydantic-settings), JSON 로깅, traceId contextvars
 tests/unit/  tests/integration/
-docs/                # 운영 문서 (E2E용 LLM 모드별 기동: e2e-llm-modes.md)
+docs/                # 운영 문서 (E2E용 LLM 모드별 기동: e2e-llm-modes.md, 컨테이너 이미지: docker.md)
+Dockerfile           # 멀티 스테이지(CPU torch, 임베딩 모델 포함, 비루트). .dockerignore는 허용 목록
 ```
 
 ## 개발 규칙
