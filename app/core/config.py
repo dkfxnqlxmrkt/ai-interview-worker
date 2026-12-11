@@ -3,8 +3,11 @@
 from functools import lru_cache
 from typing import Literal
 
-from pydantic import Field, SecretStr
+from pydantic import Field, SecretStr, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+# 꼬리질문 타임아웃 뒤 MAIN 대체에 남겨 둘 최소 시간(요청 데드라인 기준)
+FOLLOW_UP_FALLBACK_MARGIN_SECONDS = 1.5
 
 
 class Settings(BaseSettings):
@@ -32,8 +35,10 @@ class Settings(BaseSettings):
     llm_provider: Literal["ollama", "fake"] = "ollama"
     ollama_base_url: str = "http://localhost:11434"
     llm_model: str = "qwen2.5:3b"
-    # Core API 응답 타임아웃(15초)보다 짧게 둔다
-    llm_timeout_seconds: float = Field(default=8.0, gt=0, lt=15)
+    # 꼬리질문(동기 API) LLM 타임아웃. 요청 데드라인(request_deadline_seconds)보다 짧아야
+    # 타임아웃 뒤 본질문(MAIN) 대체까지 데드라인 안에 끝난다(아래 검증).
+    # CPU 소형 모델 실측: 축소 프롬프트(455~531토큰)로 7.6~13.4초 (2026-12-11, qwen2.5:3b)
+    llm_timeout_seconds: float = Field(default=11.0, gt=0, lt=15)
     # 답변 채점(evaluate_answer)은 Kafka Consumer가 비동기로 호출하므로 15초 한도와 무관하다.
     # CPU 소형 모델 실측: 출력 ~180토큰, 9~22초 (2026-12-10, qwen2.5:3b, 12코어)
     llm_evaluation_timeout_seconds: float = Field(default=60.0, gt=0, le=300)
@@ -46,7 +51,7 @@ class Settings(BaseSettings):
     # 종합 리포트(generate_report)도 비동기. 출력이 채점보다 길다
     llm_report_timeout_seconds: float = Field(default=120.0, gt=0, le=600)
 
-    # LLM 우선순위: CPU Ollama는 요청을 하나씩 처리하므로 채점이 돌면 꼬리질문(8s)이 타임아웃난다.
+    # LLM 우선순위: CPU Ollama는 요청을 하나씩 처리하므로 채점이 돌면 꼬리질문이 타임아웃난다.
     # (실측 2026-12-10: 채점 1건과 동시이면 꼬리질문 8s 초과 → MAIN 대체)
     # 백그라운드 호출(채점·리포트)은 프로세스당 동시 N건, 꼬리질문이 처리 중이거나
     # 마지막 꼬리질문 뒤 quiet 초가 지나지 않았으면 시작을 미룬다.
@@ -82,6 +87,21 @@ class Settings(BaseSettings):
     # 대기 후에도 남은 PENDING·ANALYZING·FAILED 문항은 리포트 워커가 직접 채점한다
     report_pending_wait_seconds: float = Field(default=60.0, ge=0)
     report_pending_poll_seconds: float = Field(default=2.0, gt=0)
+
+    @model_validator(mode="after")
+    def _llm_timeout_within_request_deadline(self) -> "Settings":
+        """꼬리질문 타임아웃 뒤 MAIN 대체(임베딩·RAG 조회)까지 요청 데드라인 안에 끝나야 한다.
+
+        대체 실측은 약 100ms지만 Ollama가 CPU를 점유하면 임베딩이 느려질 수 있어 여유를 둔다.
+        """
+        margin = self.request_deadline_seconds - self.llm_timeout_seconds
+        if margin < FOLLOW_UP_FALLBACK_MARGIN_SECONDS:
+            raise ValueError(
+                "llm_timeout_seconds는 request_deadline_seconds보다 "
+                f"{FOLLOW_UP_FALLBACK_MARGIN_SECONDS}초 이상 작아야 한다 "
+                f"({self.llm_timeout_seconds}, {self.request_deadline_seconds})"
+            )
+        return self
 
     # 접속 문자열은 app/db/pool.py의 build_conninfo(이스케이프 처리)로 만든다.
 

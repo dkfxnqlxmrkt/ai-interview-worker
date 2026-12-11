@@ -47,6 +47,8 @@ class FollowUpRequest(BaseModel):
 class FollowUpQuestion(BaseModel):
     # 앞뒤 공백을 제거한 뒤 길이를 검사한다. 공백뿐인 출력은 검증 실패(→ MAIN 대체)가 된다.
     # (Core API는 isBlank 질문을 503으로 처리한다)
+    # 상한 300자는 프롬프트 안내값(prompts.FOLLOW_UP_MAX_CHARS, 100자)보다 넉넉한 검증 한도다.
+    # 모델이 안내값을 조금 넘겨도 대체(MAIN)되지 않게 하고, 출력 토큰은 num_predict로 제한한다.
     model_config = ConfigDict(str_strip_whitespace=True)
 
     question_text: str = Field(min_length=5, max_length=300)

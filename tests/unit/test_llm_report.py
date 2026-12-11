@@ -250,6 +250,7 @@ async def test_generate_report_request_body_and_result(caplog):
     assert body["format"] == ReportResult.model_json_schema()
     assert body["keep_alive"] == "30m"
     assert body["stream"] is False
+    assert "num_predict" not in body["options"]  # 리포트는 출력 토큰을 제한하지 않는다
     assert [m["role"] for m in body["messages"]] == ["system", "user"]
     # 기본 리포트 타임아웃 120s가 httpx 요청에 적용된다 (클라이언트 기본 1s에 묶이지 않음)
     assert DEFAULT_REPORT_TIMEOUT_SECONDS == 120.0

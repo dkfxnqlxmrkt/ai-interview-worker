@@ -1,7 +1,7 @@
 """LLM 호출 우선순위 게이트. 꼬리질문(동기 API)을 채점·리포트(Kafka, 비동기)보다 먼저 처리한다.
 
 CPU Ollama는 요청을 하나씩 처리하고 처리 중인 요청을 선점할 수 없다. 채점이 먼저 Ollama를
-잡으면 바로 뒤에 들어온 꼬리질문이 타임아웃(8s)으로 MAIN 대체된다.
+잡으면 바로 뒤에 들어온 꼬리질문이 타임아웃(`llm_timeout_seconds`)으로 MAIN 대체된다.
 (실측 2026-12-10, qwen2.5:3b CPU: 꼬리질문 단독 7.2s, 채점과 동시이면 8s 초과)
 
 - interactive(`generate_follow_up`): 기다리지 않고 바로 inner를 호출한다. 진행 중 건수와

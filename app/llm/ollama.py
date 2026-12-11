@@ -6,6 +6,7 @@
   asyncio.timeout과 httpx 요청 타임아웃 모두 해당 작업 값으로 요청마다 지정한다.
 - `keep_alive`를 매 요청에 실어 유휴 후 모델이 내려가지 않게 하고, 기동 시 `warm_up()`으로
   모델을 미리 메모리에 올린다. (`warm_up`은 LLMAdapter 프로토콜 밖의 Ollama 전용 기능)
+- 꼬리질문은 `num_predict`로 출력 토큰을 제한한다(동기 한도). 채점·리포트는 제한하지 않는다.
 - 로그에는 소요 시간·모델·결과 유형만 남긴다. (프롬프트·답변·LLM 원문 금지)
 - `LLMError`가 아닌 예외(잘못된 URL, 닫힌 클라이언트 등)도 `LLMUnavailableError`로 감싸
   호출부가 대체 동작(MAIN)을 하게 한다. `asyncio.CancelledError`는 감싸지 않고 그대로 전파한다.
@@ -48,6 +49,11 @@ DEFAULT_EVALUATION_TIMEOUT_SECONDS = 60.0
 DEFAULT_REPORT_TIMEOUT_SECONDS = 120.0
 # 기동 워밍업 한도. 실측: 모델 로드 3.4s + 첫 프롬프트 처리 약 11s (2026-12-10, qwen2.5:3b, CPU)
 DEFAULT_WARM_UP_TIMEOUT_SECONDS = 60.0
+# 꼬리질문 출력 토큰 상한. 실측 출력은 29~73토큰(JSON 래퍼 포함, 2026-12-11 qwen2.5:3b)이다.
+# 안내값(100자)을 넘겨 길게 쓰는 경우까지 잘리지 않게 128로 둔다(128토큰 생성 ≈ 10초 상한).
+# 잘리면 JSON이 깨져 LLMResponseParseError → MAIN 대체가 된다.
+# 채점·리포트(비동기)에는 걸지 않는다(출력이 길고 잘리면 JSON 파싱이 실패한다).
+FOLLOW_UP_NUM_PREDICT = 128
 # 워밍업은 실제 꼬리질문 프롬프트를 1토큰만 생성시킨다. (시스템 프롬프트 처리·런타임 초기화)
 _WARM_UP_NUM_PREDICT = 1
 _WARM_UP_REQUEST = FollowUpRequest(
@@ -101,6 +107,7 @@ class OllamaAdapter:
             build_follow_up_messages(request),
             FollowUpQuestion,
             self._follow_up_timeout_seconds,
+            num_predict=FOLLOW_UP_NUM_PREDICT,
         )
 
     async def evaluate_answer(self, request: AnswerEvaluationRequest) -> AnswerEvaluation:
@@ -164,13 +171,22 @@ class OllamaAdapter:
         if self._owns_client:
             await self._client.aclose()
 
-    def _payload(self, messages: list[ChatMessage], result_model: type[BaseModel]) -> dict:
+    def _payload(
+        self,
+        messages: list[ChatMessage],
+        result_model: type[BaseModel],
+        num_predict: int | None = None,
+    ) -> dict:
+        """`num_predict`가 None이면 options에 넣지 않는다(Ollama 기본값, 상한 없음)."""
+        options: dict[str, Any] = {"temperature": self._temperature}
+        if num_predict is not None:
+            options["num_predict"] = num_predict
         payload: dict[str, Any] = {
             "model": self._model,
             "messages": messages,
             "stream": False,
             "format": result_model.model_json_schema(),
-            "options": {"temperature": self._temperature},
+            "options": options,
         }
         if self._keep_alive is not None:
             payload["keep_alive"] = self._keep_alive
@@ -182,12 +198,16 @@ class OllamaAdapter:
         messages: list[ChatMessage],
         result_model: type[T],
         timeout_seconds: float,
+        *,
+        num_predict: int | None = None,
     ) -> T:
         started = time.perf_counter()
         outcome = "error"
         try:
             async with asyncio.timeout(timeout_seconds):
-                body = await self._post(self._payload(messages, result_model), timeout_seconds)
+                body = await self._post(
+                    self._payload(messages, result_model, num_predict), timeout_seconds
+                )
             content = _extract_content(body)
             result = parse_llm_json(content, result_model)
             outcome = "success"
