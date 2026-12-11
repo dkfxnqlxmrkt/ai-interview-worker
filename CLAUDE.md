@@ -44,7 +44,8 @@ ruff format . && ruff check --fix .         # 포맷·린트
 - 통합 테스트는 Docker가 실행 중이어야 한다. (Testcontainers가 `pgvector/pgvector:pg17`·`apache/kafka:3.8.0`을 띄운다 — backend와 같은 이미지)
 - 통합 테스트 DB 스키마는 backend의 Flyway SQL(`../ai-interview-backend/src/main/resources/db/migration/V*.sql`)을 순서대로 적용해 만든다. 스키마를 직접 정의하지 않는다.
 - 단위 테스트에서 LLM·임베딩 모델은 가짜 구현(fake)으로 바꾼다. 실제 LLM을 호출하는 테스트는 기본 실행에서 빼고 마커로 분리한다.
-- 로컬 실행 환경변수는 아래 "환경변수" 절을 참고한다. 앱은 로컬 실행 편의를 위해 `.env`를 읽지만, Claude는 `.env`를 읽지 않고(권한 규칙으로 차단) 커밋하지 않는다.
+- 로컬 비밀값은 infra `.env`(`../ai-interview-infra/.env`, 키 목록은 infra `.env.example`) 하나를 채우면 된다. 앱은 레포 루트에서 실행할 때 이 파일을 읽는다. 레포 `.env`는 infra 값을 덮어쓸 때만 만든다. 우선순위: 환경변수 > 레포 `.env` > infra `.env`. Claude는 `.env`를 읽지 않고(권한 규칙으로 차단) 커밋하지 않는다.
+- 테스트는 env 파일을 읽지 않는다(`tests/conftest.py`). 개발자 PC의 `.env`가 테스트 결과를 바꾸지 않는다.
 - 로컬 LLM: `ollama pull qwen2.5:3b` 후 `ollama serve`. Ollama 없이 띄우려면 `LLM_PROVIDER=fake`.
 
 ## 검증 명령
@@ -82,7 +83,7 @@ pytest tests/unit                       # Docker가 없을 때: 단위 테스트
 
 ## 환경변수
 
-키·기본값·설명은 [.claude/references/env.md](.claude/references/env.md)에 있다. 설정을 추가·변경할 때만 읽는다. 새 설정은 `app/core/config.py`의 `Settings`와 그 표에 함께 추가한다.
+로컬에서는 infra `.env` 하나를 채우면 된다(레포 `.env`는 덮어쓸 때만). 키·기본값·설명·우선순위는 [.claude/references/env.md](.claude/references/env.md)에 있다. 설정을 추가·변경할 때만 읽는다. 새 설정은 `app/core/config.py`의 `Settings`와 그 표에 함께 추가한다.
 
 ## 프로젝트 구조
 

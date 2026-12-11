@@ -2,6 +2,16 @@
 
 앱 설정 키 목록. 원본은 `app/core/config.py`의 `Settings`다. 새 설정은 `Settings`와 이 표에 함께 추가한다.
 
+## 로컬 설정 파일
+
+- infra `.env` 하나를 채우면 된다: `../ai-interview-infra/.env` (git 미추적, 키 목록은 infra `.env.example`). backend와 같은 파일을 쓴다. worker가 쓰는 키는 `DB_NAME`·`DB_USER`·`DB_PASSWORD`, 선택으로 `LLM_PROVIDER`·`OLLAMA_BASE_URL`·`LLM_MODEL`이다. backend 전용 키(`JWT_SECRET`, `GOOGLE_*`, `MAIL_*` 등)는 무시한다(`extra="ignore"`).
+- 레포 `.env`는 infra 값을 이 레포에서만 덮어쓸 때만 만든다. 이 레포에 `.env.example`은 두지 않는다.
+- 우선순위: 실제 환경변수 > 레포 `.env` > infra `.env` > 기본값. 키는 대소문자를 가리지 않는다.
+- 경로는 실행 디렉터리 기준이다(`ENV_FILES`). 레포 루트에서 `uvicorn`을 실행한다. 파일이 없으면 건너뛰고 환경변수만 쓴다.
+- 테스트는 env 파일을 읽지 않는다(`tests/conftest.py`가 `env_file`을 끈다). 우선순위는 `tests/unit/test_core_config.py`가 가짜 파일로 검증한다.
+
+## 키
+
 | 키 | 기본값 | 설명 |
 | --- | --- | --- |
 | `DB_HOST` `DB_PORT` `DB_NAME` `DB_USER` | `localhost` `5432` `ai_interview` `ai_interview` | data-pipeline과 같은 키 |
