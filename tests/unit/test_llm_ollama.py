@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import logging
 import os
 import time
 
@@ -294,6 +295,33 @@ async def test_cancellation_is_not_wrapped(caplog):
     records = [r for r in caplog.records if r.name == "app.llm.ollama"]
     assert len(records) == 1
     assert records[0].llmOutcome == "cancelled"
+    assert records[0].levelno == logging.INFO  # 취소는 실패(WARNING)가 아니다 (AIS-51 선점)
+
+
+async def test_cancelled_evaluation_is_not_timeout_or_unavailable():
+    """채점 중 취소(꼬리질문 선점)는 채점 타임아웃 안이라도 LLMError로 바뀌지 않는다."""
+    started = asyncio.Event()
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        started.set()
+        await asyncio.sleep(10)
+        return _chat_response(EVALUATION_CONTENT)
+
+    transport = httpx.MockTransport(handler)
+    client = httpx.AsyncClient(transport=transport)
+    adapter = OllamaAdapter(
+        base_url="http://ollama:11434",
+        model="qwen2.5:3b",
+        follow_up_timeout_seconds=0.01,  # 꼬리질문 타임아웃과 섞이지 않는다
+        evaluation_timeout_seconds=5.0,
+        client=client,
+    )
+    task = asyncio.create_task(adapter.evaluate_answer(EVALUATION_REQUEST))
+    await started.wait()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    await client.aclose()
 
 
 # --- 작업별 타임아웃·keep_alive·워밍업 ---
@@ -609,3 +637,32 @@ async def test_follow_up_truncated_by_num_predict_raises_parse_error():
     with pytest.raises(LLMResponseParseError):
         await adapter.generate_follow_up(FOLLOW_UP_REQUEST)
     await client.aclose()
+
+
+async def test_num_batch_is_same_on_every_call_including_warm_up():
+    """선점·타임아웃 뒤 Ollama가 빨리 멈추도록 작은 묶음 크기를 모든 호출에 같은 값으로 건다.
+
+    값이 호출마다 다르면 Ollama가 모델을 다시 올린다.
+    """
+    from app.llm.ollama import NUM_BATCH
+
+    bodies: list[dict] = []
+    responses = iter(
+        [
+            '{"question_text": "워밍업"}',
+            '{"question_text": "규칙 문서화 후 변화는요?"}',
+            '{"score": 70, "feedback": "좋습니다.", "summary": "요약"}',
+        ]
+    )
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        bodies.append(json.loads(request.content))
+        return _chat_response(next(responses))
+
+    adapter, client = _adapter(handler)
+    await adapter.warm_up()
+    await adapter.generate_follow_up(FOLLOW_UP_REQUEST)
+    await adapter.evaluate_answer(EVALUATION_REQUEST)
+    await client.aclose()
+    assert NUM_BATCH == 64
+    assert [b["options"]["num_batch"] for b in bodies] == [64, 64, 64]

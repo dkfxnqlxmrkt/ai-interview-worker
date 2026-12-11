@@ -36,7 +36,7 @@ def create_llm_adapter(settings: Settings) -> LLMAdapter:
 def wrap_with_priority(adapter: LLMAdapter, settings: Settings) -> PriorityLLMAdapter:
     """꼬리질문 우선 게이트로 감싼다. (app/llm/priority.py)
 
-    `llm_provider=fake`면 Ollama 경합이 없으므로 delay·quiet·세션 대기를 0으로 둔다.
+    `llm_provider=fake`면 Ollama 경합이 없으므로 delay·quiet·세션 대기·선점 상한을 0으로 둔다.
     (로컬 실행·lifespan 테스트에서 채점·리포트가 불필요하게 늦어지지 않게)
     동시 건수 제한은 그대로 적용한다.
     """
@@ -47,6 +47,10 @@ def wrap_with_priority(adapter: LLMAdapter, settings: Settings) -> PriorityLLMAd
         background_delay_seconds=0.0 if is_fake else settings.llm_background_delay_seconds,
         background_quiet_seconds=0.0 if is_fake else settings.llm_background_quiet_seconds,
         session_wait_seconds=0.0 if is_fake else settings.llm_background_session_wait_seconds,
+        max_preemptions=0 if is_fake else settings.llm_background_max_preemptions,
+        follow_up_timeout_seconds=settings.llm_timeout_seconds,
+        evaluation_timeout_seconds=settings.llm_evaluation_timeout_seconds,
+        report_timeout_seconds=settings.llm_report_timeout_seconds,
     )
 
 

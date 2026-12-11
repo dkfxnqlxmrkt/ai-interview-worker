@@ -62,6 +62,15 @@ def _log_result(message: str, result: QuestionResult, started: float, **extra: A
             "knowledgeId": result.knowledge_id,
             "fallback": result.fallback,
             "elapsedMs": _elapsed_ms(started),
+            # 대체 시에만: LLM 실패 시점에 미리 시작한 후보 조회가 끝나 있었는지·그 뒤 기다린 시간
+            **(
+                {
+                    "fallbackPrefetchReady": result.fallback_prefetch_ready,
+                    "fallbackWaitMs": result.fallback_wait_ms,
+                }
+                if result.fallback
+                else {}
+            ),
         },
     )
 
