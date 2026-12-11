@@ -28,4 +28,5 @@
 | `LLM_BACKGROUND_CONCURRENCY` | `1` | 채점·리포트 LLM 동시 호출 수 (프로세스당) |
 | `LLM_BACKGROUND_DELAY_SECONDS` `LLM_BACKGROUND_QUIET_SECONDS` | `3` `5` | 꼬리질문 우선: 리포트·리포트 워커 직접 채점의 시작 지연(다른 세션 꼬리질문 보호용 최소 지연), 마지막 꼬리질문 뒤 대기(모든 백그라운드 호출) |
 | `LLM_BACKGROUND_SESSION_WAIT_SECONDS` | `30` | 꼬리질문 우선: answer.submitted 채점이 그 세션의 다음 질문 응답(`/questions/next`) 또는 면접 종료를 기다리는 상한. 이 경로는 delay 미적용. `LLM_PROVIDER=fake`면 0 |
+| `LLM_BACKGROUND_MAX_PREEMPTIONS` | `3` | 꼬리질문 선점: 꼬리질문이 시작되면 실행 중인 채점·리포트 LLM 호출을 취소하고 꼬리질문 뒤 처음부터 다시 실행한다. 선점은 메시지 처리 데드라인까지 남은 예산에서 남은 작업 예약 시간(직접 채점 남은 문항 × `LLM_EVALUATION_TIMEOUT_SECONDS` + `LLM_REPORT_TIMEOUT_SECONDS` + 뒤 호출 수 × 호출당 대기 상한 `LLM_BACKGROUND_DELAY_SECONDS` + 60s)을 뺀 값이 재실행 비용 상한(`LLM_TIMEOUT_SECONDS` + quiet + 대기 상한 60s + 작업 타임아웃) 이상일 때만 한다. 이 값은 호출 1건당 선점 횟수 보조 상한(넘으면 끝까지 실행). `0`이면 선점 안 함. `LLM_PROVIDER=fake`면 0 |
 | `LOG_LEVEL` | `INFO` | |
