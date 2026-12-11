@@ -10,7 +10,7 @@
 | `LLM_PROVIDER` | `ollama` | `ollama` \| `fake` |
 | `OLLAMA_BASE_URL` | `http://localhost:11434` | |
 | `LLM_MODEL` | `qwen2.5:3b` | |
-| `LLM_TIMEOUT_SECONDS` | `8` | 꼬리질문(동기 API) LLM 타임아웃. Core API 응답 타임아웃(15초)보다 작아야 한다 (0 < x < 15) |
+| `LLM_TIMEOUT_SECONDS` | `11` | 꼬리질문(동기 API) LLM 타임아웃. `REQUEST_DEADLINE_SECONDS`보다 1.5초 이상 작아야 한다(기동 시 검증, 타임아웃 뒤 MAIN 대체까지 데드라인 안). (0 < x < 15) |
 | `LLM_EVALUATION_TIMEOUT_SECONDS` | `60` | 답변 채점(비동기) LLM 타임아웃 |
 | `LLM_KEEP_ALIVE` | `30m` | Ollama 모델 메모리 유지 시간 (유휴 후 재로딩 방지) |
 | `RAG_CANDIDATE_LIMIT` | `10` | 본질문 유사도 후보 수 |

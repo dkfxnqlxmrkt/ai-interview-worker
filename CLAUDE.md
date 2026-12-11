@@ -90,8 +90,8 @@ tests/unit/  tests/integration/
 - `report.generated` 발행 시 키는 `userId`, 헤더 `X-Trace-Id`·`X-Event-Id`·`X-Retry-Count: 0`, `occurredAt`은 `+09:00` ISO-8601.
 
 ### LLM 호출
-- LLM 어댑터는 `create_llm_adapter`로 만든 뒤 반드시 `wrap_with_priority`로 감싸 **한 인스턴스**를 질문 서비스와 Kafka 런타임이 함께 쓴다(`app/main.py`). 감싸지 않으면 꼬리질문 우선 게이트가 적용되지 않아 채점 중 꼬리질문이 8초를 넘긴다.
-- 꼬리질문은 동기(8s), 채점·리포트는 비동기(60s·120s, 프로세스당 동시 1건)다.
+- LLM 어댑터는 `create_llm_adapter`로 만든 뒤 반드시 `wrap_with_priority`로 감싸 **한 인스턴스**를 질문 서비스와 Kafka 런타임이 함께 쓴다(`app/main.py`). 감싸지 않으면 꼬리질문 우선 게이트가 적용되지 않아 채점 중 꼬리질문이 타임아웃(11초)을 넘겨 MAIN 대체된다.
+- 꼬리질문은 동기(11s, 요청 데드라인 13s 안), 채점·리포트는 비동기(60s·120s, 프로세스당 동시 1건)다.
 
 ### 로그·보안
 - 모든 로그는 JSON 한 줄, `service: "ai-worker"`, `traceId` 포함. `dlqTopic` 필드는 DLQ 적재 로그에만 넣는다.
