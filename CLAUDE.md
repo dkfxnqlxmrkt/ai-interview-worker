@@ -10,6 +10,7 @@ AI 면접 시스템의 AI Worker(FastAPI) 레포지토리. Core API(Spring Boot)
 | `answer.submitted` 소비 | 문항별 채점·피드백 → `interview_qa_logs` 분석 필드 저장 |
 | `interview.completed` 소비 | 레이스 가드 → 종합 리포트 저장, 세션 `COMPLETED` → `report.generated` 발행 |
 | 장애 처리 | 1s→2s→4s 3회 재시도 후 `<토픽>.dlq`, `processed_events` 멱등성 |
+| 상태 확인 | `GET /health`(liveness, `llmProvider`), `GET /health/llm`(LLM 접속 가능 여부). 모드별 기동은 [docs/e2e-llm-modes.md](docs/e2e-llm-modes.md) |
 
 **계약(API·이벤트·DB 쓰기 책임·로그 형식)은 [.claude/references/contracts.md](.claude/references/contracts.md)에 정리돼 있다.** 코드를 쓰기 전에 해당 절을 읽는다. 원본은 Confluence AIS 스페이스이며, 둘이 다르면 Confluence를 따르고 `/spec-sync`로 요약을 갱신한다.
 
@@ -90,7 +91,7 @@ pytest tests/unit                       # Docker가 없을 때: 단위 테스트
 ```
 app/
   main.py            # FastAPI 앱, lifespan에서 Consumer 시작·종료
-  api/               # /ai/v1/questions 라우터, 요청·응답 스키마(계약 그대로), 에러 응답
+  api/               # /ai/v1/questions 라우터, /health 라우터(health.py), 요청·응답 스키마(계약 그대로), 에러 응답
   questions/         # 질문 선택 규칙(policy, 순수 로직)과 QuestionService
   rag/               # 임베딩, pgvector 검색 (base.py: 인터페이스)
   llm/               # LLM Adapter 인터페이스(base.py)·구현, 프롬프트 템플릿, 응답 JSON 파싱
@@ -99,6 +100,7 @@ app/
   db/                # 커넥션 풀(pool.py), 리포지토리(Worker 쓰기 책임 범위만)
   core/              # 설정(pydantic-settings), JSON 로깅, traceId contextvars
 tests/unit/  tests/integration/
+docs/                # 운영 문서 (E2E용 LLM 모드별 기동: e2e-llm-modes.md)
 ```
 
 ## 개발 규칙

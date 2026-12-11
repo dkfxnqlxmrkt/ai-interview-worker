@@ -22,6 +22,7 @@ from contextlib import AbstractAsyncContextManager, AsyncExitStack, asynccontext
 from fastapi import FastAPI
 
 from app.api.errors import UnhandledErrorMiddleware, register_exception_handlers
+from app.api.health import router as health_router
 from app.api.questions import router as questions_router
 from app.consumers.runtime import build_kafka_runtime
 from app.core.config import get_settings
@@ -117,11 +118,8 @@ def create_app(*, lifespan: Lifespan | None = lifespan) -> FastAPI:
     app.add_middleware(TraceIdMiddleware)
 
     app.include_router(questions_router, prefix=API_PREFIX)
-
-    @app.get("/health", tags=["health"])
-    async def health() -> dict[str, str]:
-        """liveness. DB·모델 상태는 확인하지 않는다."""
-        return {"status": "UP"}
+    # /health(liveness, llmProvider), /health/llm(LLM 접속 확인). app/api/health.py
+    app.include_router(health_router)
 
     return app
 
