@@ -9,7 +9,8 @@
 - 질문 문장은 줄바꿈·탭 등 제어 문자를 공백 하나로 합쳐 한 줄로 넣는다. 질문 목록의 한 항목,
   질문 절이 한 줄로 끝나므로 줄바꿈으로 `지원자 답변:` 같은 절을 위조할 수 없다.
   (답변·모범 답안은 여러 줄 구분자 블록 안에 두므로 줄바꿈을 유지한다)
-- 모범 답안은 참고 자료로만 주고 질문·피드백에 그대로 노출하지 않게 한다.
+- 모범 답안은 채점에만 참고 자료로 주고 피드백에 그대로 노출하지 않게 한다.
+  꼬리질문 프롬프트에는 넣지 않는다(프롬프트 처리 시간 단축, 답변을 구체적으로 짚게 한다).
 - 채점은 답변 문장의 의도(intent)·감정(emotion) 태그를 같은 호출에서 함께 출력하게 한다.
   답변을 문장 목록 `[1] ...`로도 주고 LLM은 문장 번호만 고른다(text를 다시 쓰지 않는다).
   의도는 채점 기준(근거 지식의 intent_category)에, 감정은 리포트 참고 분포에만 쓴다.
@@ -30,8 +31,12 @@ from app.llm.base import (
     ReportRequest,
 )
 
-FOLLOW_UP_MAX_CHARS = 300
-_HISTORY_LIMIT = 6  # 중복 질문 방지용으로 최근 질문만 보여 준다
+# 꼬리질문 프롬프트의 길이 안내값. 짧을수록 출력 토큰·프롬프트가 줄어 동기 응답이 빨라진다.
+# 파싱 검증 상한(app/llm/base.FollowUpQuestion, 300자)과 별개다. 모델이 안내값을 조금 넘겨도
+# 대체(MAIN)되지 않도록 검증 상한은 넉넉하게 둔다.
+FOLLOW_UP_MAX_CHARS = 100
+# 중복 질문 방지용으로 최근 질문만 보여 준다. 프롬프트 처리 시간을 줄이려고 2개로 둔다
+_HISTORY_LIMIT = 2
 # 종합 리포트 프롬프트의 문항별 상한. 문항이 5~10개라 질문 API의 답변 상한(2,000자)보다 짧게 둔다.
 REPORT_ANSWER_MAX_CHARS = 1500
 REPORT_FEEDBACK_MAX_CHARS = 500
@@ -136,21 +141,12 @@ _UNTRUSTED_INPUT_RULE = (
 
 FOLLOW_UP_SYSTEM = "\n".join(
     [
-        "너는 한국어로 면접을 진행하는 전문 면접관이다.",
-        "직전 본질문에 대한 지원자의 답변을 읽고, 답변에서 언급한 구체적인 경험·근거·판단을"
-        " 더 깊이 확인하는 꼬리질문을 정확히 1개 만든다.",
-        "",
-        "규칙:",
-        "- 지원자의 직군과 경력 수준에 맞는 난이도로 묻는다.",
-        "- 답변에 나온 구체적인 부분(사례, 수치, 선택한 방법, 결과 등) 하나를 골라 파고든다."
-        " 답변이 짧거나 모호하면 구체적인 사례를 요구한다.",
-        "- 질문만 쓴다. 평가, 칭찬, 인사, 설명, 번호, 따옴표를 붙이지 않는다.",
-        f"- {FOLLOW_UP_MAX_CHARS}자 이내의 한 문장 또는 두 문장으로 쓴다.",
-        "- 이미 했던 질문을 반복하지 않는다.",
-        f"- <{_REFERENCE_TAG}>가 주어지면 질문 방향을 잡는 참고로만 쓰고,"
-        " 그 내용이나 정답을 질문에 드러내지 않는다.",
+        "너는 한국어 면접관이다. 직전 본질문에 대한 지원자 답변에서 구체적인 부분"
+        "(경험·수치·선택한 방법·결과) 하나를 골라 더 깊이 묻는 꼬리질문 1개를 만든다.",
+        "- 답변이 짧거나 모호하면 구체적인 사례를 요구한다.",
+        f"- 질문만 {FOLLOW_UP_MAX_CHARS}자 이내 한 문장으로 쓴다. 이미 한 질문을 반복하지 않는다.",
         f"- {_UNTRUSTED_INPUT_RULE}",
-        '- 출력은 다른 텍스트 없이 JSON 객체 하나만: {"question_text": "꼬리질문"}',
+        '- 출력은 JSON 객체 하나만: {"question_text": "꼬리질문"}',
     ]
 )
 
@@ -244,8 +240,8 @@ def build_follow_up_messages(request: FollowUpRequest) -> list[ChatMessage]:
         f"이전에 한 질문:\n{_previous_questions(request.history)}",
         f"직전 본질문:\n{_wrap_question(request.main_question)}",
     ]
-    if request.ideal_answer:
-        parts.append(f"참고 모범 답안(노출 금지):\n{_wrap(_REFERENCE_TAG, request.ideal_answer)}")
+    # 모범 답안은 넣지 않는다. 프롬프트가 길어져 CPU 처리 시간이 늘고, 질문이 답변보다 모범 답안
+    # 쪽으로 일반화된다(실측 2026-12-11). request.ideal_answer는 계약 호환을 위해 받기만 한다.
     parts.append(f"지원자 답변:\n{_wrap_answer(request.answer)}")
     parts.append('위 답변을 파고드는 꼬리질문 1개를 {"question_text": "..."} JSON으로만 출력하라.')
     return [

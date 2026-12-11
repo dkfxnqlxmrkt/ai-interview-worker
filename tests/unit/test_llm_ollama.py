@@ -19,7 +19,7 @@ from app.llm.base import (
     LLMTimeoutError,
     LLMUnavailableError,
 )
-from app.llm.ollama import OllamaAdapter
+from app.llm.ollama import FOLLOW_UP_NUM_PREDICT, OllamaAdapter
 
 BASE_URL = "http://ollama.test"
 MODEL = "qwen2.5:3b"
@@ -448,8 +448,8 @@ async def test_warm_up_failure_returns_false_without_raising(handler, caplog):
     assert record.llmOperation == "warm_up"
 
 
-async def test_warm_up_does_not_limit_tokens_of_real_calls():
-    """num_predict는 워밍업 요청에만 붙는다 (payload 공유로 새지 않는다)."""
+async def test_warm_up_num_predict_does_not_leak_into_follow_up():
+    """워밍업의 num_predict 1이 실제 꼬리질문 요청에 새지 않는다 (꼬리질문은 자체 상한 128)."""
     bodies: list[dict] = []
 
     def handler(request: httpx.Request) -> httpx.Response:
@@ -461,6 +461,28 @@ async def test_warm_up_does_not_limit_tokens_of_real_calls():
     await adapter.generate_follow_up(FOLLOW_UP_REQUEST)
     await client.aclose()
     assert bodies[0]["options"]["num_predict"] == 1
+    assert bodies[1]["options"]["num_predict"] == FOLLOW_UP_NUM_PREDICT == 128
+
+
+async def test_num_predict_only_on_follow_up_not_on_evaluation():
+    """꼬리질문(동기)만 출력 토큰을 제한한다. 채점은 잘리면 JSON이 깨지므로 제한하지 않는다."""
+    bodies: list[dict] = []
+    responses = iter(
+        [
+            '{"question_text": "규칙 문서화 후 변화는요?"}',
+            '{"score": 70, "feedback": "좋습니다.", "summary": "요약"}',
+        ]
+    )
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        bodies.append(json.loads(request.content))
+        return _chat_response(next(responses))
+
+    adapter, client = _adapter(handler)
+    await adapter.generate_follow_up(FOLLOW_UP_REQUEST)
+    await adapter.evaluate_answer(EVALUATION_REQUEST)
+    await client.aclose()
+    assert bodies[0]["options"]["num_predict"] == 128
     assert "num_predict" not in bodies[1]["options"]
 
 
@@ -525,7 +547,7 @@ def _loaded_models(ps_body: dict) -> list[str]:
 @pytest.mark.llm
 async def test_real_ollama_cold_start_warm_up_then_follow_up():
     """모델을 내린 상태에서 warm_up() 후 곧바로 다른 답변의 꼬리질문 1회가
-    동기 한도(llm_timeout_seconds 기본값 8s) 안에 끝나야 한다."""
+    동기 한도(llm_timeout_seconds 기본값 11s) 안에 끝나야 한다."""
     limit = Settings.model_fields["llm_timeout_seconds"].default
     adapter = _real_adapter()
     try:
@@ -579,3 +601,11 @@ async def test_real_ollama_evaluate_answer():
     assert result.feedback.strip()
     assert result.summary.strip()
     assert elapsed < limit, f"채점 호출이 {elapsed:.2f}s 걸렸다 (기준 {limit}s, warm)"
+
+
+async def test_follow_up_truncated_by_num_predict_raises_parse_error():
+    """출력 토큰 상한에 걸려 JSON이 닫히지 않으면 명시적 파싱 예외(서비스는 MAIN 대체)."""
+    adapter, client = _adapter(lambda request: _chat_response('{"question_text": "그때 병목을'))
+    with pytest.raises(LLMResponseParseError):
+        await adapter.generate_follow_up(FOLLOW_UP_REQUEST)
+    await client.aclose()
