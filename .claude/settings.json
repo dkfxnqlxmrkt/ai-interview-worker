@@ -16,6 +16,8 @@
       "Bash(git show:*)",
       "Bash(git fetch:*)",
       "Bash(git ls-files:*)",
+      "Bash(git rev-parse:*)",
+      "Bash(git remote -v)",
       "Bash(gh pr view:*)",
       "Bash(gh pr list:*)",
       "Bash(gh pr diff:*)",
@@ -45,20 +47,15 @@
       "Read(../ai-interview-*/.venv/**)",
       "Read(../ai-interview-*/build/**)",
       "Read(../ai-interview-*/.gradle/**)",
-      "Read(../ai-interview-*/node_modules/**)"
+      "Read(../ai-interview-*/node_modules/**)",
+      "Read(./build/**)",
+      "Read(./dist/**)",
+      "Read(./node_modules/**)",
+      "Read(../ai-interview-*/dist/**)",
+      "Read(../ai-interview-*/**/__pycache__/**)"
     ]
   },
   "hooks": {
-    "SessionStart": [
-      {
-        "hooks": [
-          {
-            "type": "command",
-            "command": "\"$CLAUDE_PROJECT_DIR\"/.claude/hooks/session-start.sh"
-          }
-        ]
-      }
-    ],
     "PreToolUse": [
       {
         "matcher": "Edit|Write|MultiEdit",
@@ -66,15 +63,6 @@
           {
             "type": "command",
             "command": "\"$CLAUDE_PROJECT_DIR\"/.claude/hooks/protect-schema.sh"
-          }
-        ]
-      },
-      {
-        "matcher": "Bash",
-        "hooks": [
-          {
-            "type": "command",
-            "command": "\"$CLAUDE_PROJECT_DIR\"/.claude/hooks/block-no-verify.sh"
           }
         ]
       }
@@ -91,5 +79,16 @@
         ]
       }
     ]
+  },
+  "extraKnownMarketplaces": {
+    "ai-interview": {
+      "source": {
+        "source": "directory",
+        "path": "/home/ljw/workspace/ai-interview"
+      }
+    }
+  },
+  "enabledPlugins": {
+    "aic@ai-interview": true
   }
 }
