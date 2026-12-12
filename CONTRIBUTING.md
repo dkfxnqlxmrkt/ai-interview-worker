@@ -90,7 +90,7 @@ GitHub 저장소 설정 (레포 파일이 아니라 Settings → General → Pul
 ## 코드 스타일
 
 - Ruff로 Python 코드를 포맷·린트한다. (`ruff format`, `ruff check`, 설정은 `pyproject.toml`)
-- CI(Jenkins Test Gate)에서 `ruff format --check`, `ruff check`, `pytest`가 실패하면 빌드가 중단된다.
+- CI(GitHub Actions `.github/workflows/ci.yml`, 체크 이름 `test`)에서 `ruff format --check`, `ruff check`, `pytest`가 실패하면 `develop` 병합이 막힌다(필수 체크).
 - 커밋 전에 `ruff format . && ruff check --fix .`로 포맷을 적용한다.
 
 ## 보안
