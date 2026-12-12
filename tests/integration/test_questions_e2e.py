@@ -18,6 +18,7 @@ import app.main as app_main
 from app.core.config import get_settings
 from app.llm.base import LLMTimeoutError, LLMUnavailableError
 from app.llm.fake import FakeLLMAdapter
+from tests.contracts import assert_contract
 from tests.integration.conftest import (
     COMBO_E2E,
     COMBO_EMPTY,
@@ -30,6 +31,9 @@ pytestmark = [pytest.mark.integration, pytest.mark.embedding]
 
 OCC, EXP = COMBO_E2E
 RESPONSE_KEYS = {"questionType", "questionText", "knowledgeId"}
+FIRST_SCHEMA = "ai-worker/questions-first.response.schema.json"
+NEXT_SCHEMA = "ai-worker/questions-next.response.schema.json"
+ERROR_SCHEMA = "ai-worker/error.response.schema.json"
 
 QUESTIONS = [
     "연구 과제를 수행하면서 실험 설계를 어떻게 하셨나요?",
@@ -117,6 +121,7 @@ async def test_first_returns_seeded_main_question(e2e: E2E) -> None:
     response = await e2e.client.post("/ai/v1/questions/first", json=_first_body())
     assert response.status_code == 200
     data = response.json()
+    assert_contract(FIRST_SCHEMA, data)
     assert set(data) == RESPONSE_KEYS
     assert data["questionType"] == "MAIN"
     assert data["questionText"] in e2e.knowledge
@@ -127,6 +132,7 @@ async def test_first_returns_503_when_combo_has_no_knowledge(e2e: E2E) -> None:
     response = await e2e.client.post("/ai/v1/questions/first", json=_first_body(*COMBO_EMPTY))
     assert response.status_code == 503
     assert response.json()["code"] == "KNOWLEDGE_NOT_FOUND"
+    assert_contract(ERROR_SCHEMA, response.json())
 
 
 async def test_next_after_main_returns_follow_up_with_main_knowledge_id(e2e: E2E) -> None:
@@ -139,6 +145,7 @@ async def test_next_after_main_returns_follow_up_with_main_knowledge_id(e2e: E2E
     response = await e2e.client.post("/ai/v1/questions/next", json=body)
     assert response.status_code == 200
     data = response.json()
+    assert_contract(NEXT_SCHEMA, data)
     assert set(data) == RESPONSE_KEYS
     assert data["questionType"] == "FOLLOW_UP"
     assert data["knowledgeId"] == e2e.knowledge[main_question]
@@ -193,6 +200,7 @@ async def test_next_follow_up_for_question_not_in_knowledge_has_null_id(e2e: E2E
     response = await e2e.client.post("/ai/v1/questions/next", json=body)
     assert response.status_code == 200
     data = response.json()
+    assert_contract(NEXT_SCHEMA, data)
     assert data["questionType"] == "FOLLOW_UP"
     assert "knowledgeId" in data and data["knowledgeId"] is None
 
@@ -212,6 +220,7 @@ async def test_next_after_follow_up_returns_unused_main(e2e: E2E) -> None:
         )
         assert response.status_code == 200
         data = response.json()
+        assert_contract(NEXT_SCHEMA, data)
         assert set(data) == RESPONSE_KEYS
         assert data["questionType"] == "MAIN"
         assert data["questionText"] not in used

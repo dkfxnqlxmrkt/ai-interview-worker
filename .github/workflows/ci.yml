@@ -35,18 +35,27 @@ jobs:
         with:
           path: ai-interview-worker
 
-      # 통합 테스트 스키마는 backend Flyway SQL(../ai-interview-backend/.../V*.sql)로 만든다
-      - name: backend 체크아웃 (Flyway 마이그레이션)
+      # 통합 테스트 스키마는 backend Flyway SQL(../ai-interview-backend/.../V*.sql)로 만든다.
+      # 계약 테스트(AIS-31)는 backend 계약 폴더(JSON Schema·예시)로 검증한다
+      - name: backend 체크아웃 (Flyway 마이그레이션, 계약)
         uses: actions/checkout@v4
         with:
           repository: dkfxnqlxmrkt/ai-interview-backend
           ref: develop
           path: ai-interview-backend
-          sparse-checkout: src/main/resources/db/migration
+          sparse-checkout: |
+            src/main/resources/db/migration
+            src/test/resources/contracts
 
       # 디렉터리가 없으면 통합 테스트가 조용히 skip되므로 여기서 실패시킨다
       - name: 마이그레이션 확인
         run: ls ../ai-interview-backend/src/main/resources/db/migration/V*.sql
+
+      # 계약 테스트도 CI 환경(CI=true)에서는 폴더가 없으면 실패하지만, 원인을 바로 보이게 먼저 확인한다
+      - name: 계약 확인
+        run: |
+          ls ../ai-interview-backend/src/test/resources/contracts/ai-worker/*.schema.json
+          ls ../ai-interview-backend/src/test/resources/contracts/events/*.schema.json
 
       - name: Python 3.13
         uses: actions/setup-python@v5
