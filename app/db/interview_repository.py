@@ -74,10 +74,23 @@ class QaLogForScoring:
     intent_category: str | None = None
 
 
+class IncompleteReportError(Exception):
+    """리포트 필수 값(total_score·category_scores 4개 점수·strengths·weaknesses)이 비어 있다.
+
+    저장(`insert_report`)과 조회(`get_report`)에서 낸다. 이런 리포트로 COMPLETED를 발행하지
+    않는다(report.generated 계약: COMPLETED면 reportId·totalScore가 값). 재시도 대상 예외라
+    기존 정책대로 3회 재시도 뒤 DLQ, 훅이 세션을 FAILED로 바꾸고 report.generated(FAILED)를
+    발행한다. backend V5(NOT NULL) 이후 DB에서는 생기지 않는다.
+    """
+
+
+REPORT_CATEGORY_KEYS = ("expertise", "logic", "communication", "attitude")
+
+
 @dataclass(frozen=True)
 class ReportRow:
     idx: int
-    total_score: Decimal | None
+    total_score: Decimal
 
 
 @dataclass(frozen=True)
@@ -85,7 +98,7 @@ class InsertedReport:
     """`insert_report` 결과. created=False면 이미 있던 행(재발행 이벤트·동시 처리)이다."""
 
     idx: int
-    total_score: Decimal | None
+    total_score: Decimal
     created: bool
 
 
@@ -109,6 +122,28 @@ class NewReport:
     overall_feedback: str
     strengths: list[str]
     weaknesses: list[str]
+
+
+def ensure_report_complete(report: NewReport) -> None:
+    """INSERT 전 가드. 비어 있는 값이 있으면 IncompleteReportError."""
+    missing: list[str] = []
+    if report.total_score is None:
+        missing.append("total_score")
+    scores = report.category_scores
+    if scores is None:
+        missing.append("category_scores")
+    else:
+        missing.extend(
+            f"category_scores.{key}" for key in REPORT_CATEGORY_KEYS if scores.get(key) is None
+        )
+    if report.strengths is None:
+        missing.append("strengths")
+    if report.weaknesses is None:
+        missing.append("weaknesses")
+    if missing:
+        raise IncompleteReportError(
+            f"report for session {report.session_idx} has null fields: {', '.join(missing)}"
+        )
 
 
 # --- SQL -----------------------------------------------------------------
@@ -241,8 +276,16 @@ def _qa_log_for_scoring(row: Mapping[str, Any]) -> QaLogForScoring:
     )
 
 
+def _total_score(row: Mapping[str, Any]) -> Decimal:
+    """DB에서 읽은 리포트 total_score. NULL이면(V5 NOT NULL 이전 행) IncompleteReportError."""
+    value = row["total_score"]
+    if value is None:
+        raise IncompleteReportError(f"report {row['idx']} has null total_score")
+    return value
+
+
 def _report(row: Mapping[str, Any]) -> ReportRow:
-    return ReportRow(idx=int(row["idx"]), total_score=row["total_score"])
+    return ReportRow(idx=int(row["idx"]), total_score=_total_score(row))
 
 
 class PgInterviewRepository:
@@ -357,7 +400,12 @@ class PgInterviewRepository:
         return _report(row) if row else None
 
     async def insert_report(self, conn: AsyncConnection, report: NewReport) -> InsertedReport:
-        """세션당 1행(session_idx UNIQUE). 이미 있으면 새로 만들지 않고 기존 행을 돌려준다."""
+        """세션당 1행(session_idx UNIQUE). 이미 있으면 새로 만들지 않고 기존 행을 돌려준다.
+
+        비어 있는 필수 값이 있으면 INSERT하지 않고 IncompleteReportError(호출부 트랜잭션 롤백).
+        기존 행의 total_score가 NULL이어도 IncompleteReportError.
+        """
+        ensure_report_complete(report)
         async with conn.cursor(row_factory=dict_row) as cur:
             await cur.execute(
                 INSERT_REPORT_SQL,
@@ -373,12 +421,12 @@ class PgInterviewRepository:
             row = await cur.fetchone()
             if row is not None:
                 return InsertedReport(
-                    idx=int(row["idx"]), total_score=row["total_score"], created=True
+                    idx=int(row["idx"]), total_score=_total_score(row), created=True
                 )
             await cur.execute(GET_REPORT_SQL, {"session_idx": report.session_idx})
             existing = await cur.fetchone()
         if existing is None:  # ON CONFLICT 직후 행이 사라진 경우(세션 삭제 CASCADE)
             raise LookupError(f"report for session {report.session_idx} disappeared")
         return InsertedReport(
-            idx=int(existing["idx"]), total_score=existing["total_score"], created=False
+            idx=int(existing["idx"]), total_score=_total_score(existing), created=False
         )

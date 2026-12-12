@@ -18,7 +18,12 @@ from app.consumers.events import (
     ReportStatus,
 )
 from app.core.enums import Experience, Occupation
-from app.db.interview_repository import AnalysisValues, NewReport, PgInterviewRepository
+from app.db.interview_repository import (
+    AnalysisValues,
+    IncompleteReportError,
+    NewReport,
+    PgInterviewRepository,
+)
 from app.llm.base import (
     AnswerEvaluation,
     AnswerEvaluationRequest,
@@ -388,6 +393,74 @@ async def test_insert_report_jsonb_decimal_and_conflict(repo, postgres):
     assert row[4] == "총평"
     got = await repo.get_report(session_idx)
     assert (got.idx, got.total_score) == (first.idx, Decimal("85.56"))
+
+
+async def test_insert_report_rejects_null_score_before_insert(repo, postgres):
+    """점수 없는 리포트는 INSERT하지 않고, 같은 트랜잭션의 processed_events도 롤백된다 (AIS-67)."""
+    _, session_idx, _ = seed_session(postgres.conninfo, [])
+    event_id = uuid.uuid4()
+    report = NewReport(
+        session_idx=session_idx,
+        total_score=None,
+        category_scores={"expertise": 81.5, "logic": 70.0, "communication": 90.0, "attitude": 88},
+        overall_feedback="총평",
+        strengths=["강점"],
+        weaknesses=["약점"],
+    )
+    with pytest.raises(IncompleteReportError):
+        async with repo.transaction() as conn:
+            assert await repo.mark_processed(conn, event_id, REPORT_GROUP)
+            await repo.insert_report(conn, report)
+    assert await repo.get_report(session_idx) is None
+    assert processed(postgres.conninfo, event_id) == []
+
+
+def report_total_score_nullable(conninfo: str) -> bool:
+    row = fetch_one(
+        conninfo,
+        "SELECT is_nullable FROM information_schema.columns "
+        "WHERE table_name = 'interview_reports' AND column_name = 'total_score'",
+    )
+    return row[0] == "YES"
+
+
+async def test_null_score_report_is_never_published_completed(repo, postgres):
+    """V5(NOT NULL) 이전 스키마에 남은 점수 없는 리포트: 처리·재발행·DLQ 어디서도 COMPLETED를
+    만들지 않는다. 재시도 뒤 DLQ 훅이 세션을 FAILED로 두고 FAILED를 발행한다 (AIS-67)."""
+    if not report_total_score_nullable(postgres.conninfo):
+        pytest.skip("interview_reports.total_score가 NOT NULL이라 점수 없는 행을 만들 수 없다")
+    user_idx, session_idx, qa = seed_session(postgres.conninfo, ["PENDING"])
+    set_qa_completed(postgres.conninfo, qa[0], "80")
+    with psycopg.connect(postgres.conninfo, autocommit=True) as conn:
+        conn.execute(
+            "INSERT INTO interview_reports (session_idx, overall_feedback) VALUES (%s, '총평')",
+            (session_idx,),
+        )
+    llm = StubLLM()
+    service = report_service(repo, llm)
+    event_id = uuid.uuid4()
+
+    with pytest.raises(IncompleteReportError):
+        await repo.get_report(session_idx)
+    with pytest.raises(IncompleteReportError):
+        await service.process(event_id, completed_payload(session_idx, user_idx, 1))
+    assert llm.report_calls == []
+    assert session_state(postgres.conninfo, session_idx)[0] == "ANALYZING"
+    assert processed(postgres.conninfo, event_id) == []
+
+    pub = await service.on_dead_letter(completed_payload(session_idx, user_idx, 1))
+    assert pub.status == ReportStatus.FAILED
+    assert (pub.report_id, pub.total_score) == (None, None)
+    assert session_state(postgres.conninfo, session_idx)[0] == "FAILED"
+
+    # 세션이 COMPLETED여도(정상 흐름에선 없음) 점수 없는 리포트로 COMPLETED를 발행하지 않는다
+    with psycopg.connect(postgres.conninfo, autocommit=True) as conn:
+        conn.execute(
+            "UPDATE interview_sessions SET status = 'COMPLETED' WHERE idx = %s", (session_idx,)
+        )
+    with pytest.raises(IncompleteReportError):
+        await service.process(uuid.uuid4(), completed_payload(session_idx, user_idx, 1))
+    assert await service.on_dead_letter(completed_payload(session_idx, user_idx, 1)) is None
 
 
 # --- AnswerScoringService ---------------------------------------------------

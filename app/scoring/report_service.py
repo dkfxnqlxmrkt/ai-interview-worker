@@ -28,6 +28,19 @@ DLQ 훅(`on_dead_letter`, 결정은 policy.dead_letter_action):
   간 경우 알림이 빠지지 않게 한다. eventId가 (원본 eventId, status)로 결정적이라
   중복은 Core API가 거른다.
 - 세션 없음·IN_PROGRESS → 발행하지 않는다
+
+점수 없는 리포트 가드(AIS-67, report.generated 계약: COMPLETED면 reportId·totalScore가 값):
+- 저장: `insert_report`가 필수 값(total_score·category_scores 4개·strengths·weaknesses)이 비면
+  INSERT하지 않고 IncompleteReportError → 트랜잭션 롤백(processed_events 포함), 세션은 그대로.
+  채점된 문항이 0개면 그 전에 compute_total_score가 ReportNotReadyError(리포트를 만들지 않음).
+- 조회·발행: `get_report`가 total_score NULL 행(V5 NOT NULL 이전)을 IncompleteReportError로
+  바꾸고, `completed_publication`도 None 점수를 거부한다. 그래서 새 처리·재발행 이벤트·
+  REPUBLISH 모두 COMPLETED를 만들지 않는다.
+- IncompleteReportError는 재시도 대상(기존 정책)이라 3회 재시도 뒤 DLQ. 조회 경로(기존 행)는
+  재시도해도 결과가 같지만 재시도 정책을 바꾸지 않으려고 그대로 둔다(최대 7s 지연, 결과는 같다).
+  정상 흐름과 V5 이후 DB에서는 생기지 않는 조합이다. 훅은 ANALYZING·FAILED
+  세션이면 FAILED로 두고 report.generated(FAILED)를 발행하고, COMPLETED 세션이면 발행할 리포트가
+  없는 COMPLETED와 같이 발행하지 않는다.
 """
 
 import asyncio
@@ -43,6 +56,7 @@ from app.consumers.events import (
 )
 from app.core.deadline import bind_reservation
 from app.db.interview_repository import (
+    IncompleteReportError,
     NewReport,
     PgInterviewRepository,
     QaLogRow,
@@ -82,6 +96,9 @@ DEFAULT_REPORT_CONSUMER_GROUP = "ai-report-generator"
 def completed_publication(
     user_id: int, session_id: int, report: ReportRow
 ) -> ReportGeneratedPayload:
+    """COMPLETED 발행 정보. 점수가 없는 리포트면 IncompleteReportError(발행하지 않는다)."""
+    if report.total_score is None:
+        raise IncompleteReportError(f"report {report.idx} has null total_score")
     return ReportGeneratedPayload(
         session_id=session_id,
         user_id=user_id,
@@ -174,7 +191,11 @@ class ReportService:
         self, payload: InterviewCompletedPayload, log_extra: dict
     ) -> ReportProcessingResult:
         session = await self._repo.get_session(payload.session_id)
-        report = await self._repo.get_report(payload.session_id)
+        # 리포트는 COMPLETED 세션일 때만 읽는다. 그 밖의 상태는 리포트와 관계없이 DUPLICATE라
+        # 점수 없는 리포트 가드(IncompleteReportError)가 중복 처리를 막지 않게 한다
+        report = None
+        if session is not None and session.status == SessionStatus.COMPLETED:
+            report = await self._repo.get_report(payload.session_id)
         if session is not None and report is not None and needs_republish(session.status, True):
             logger.info("report.generated republish", extra=log_extra)
             publication = completed_publication(payload.user_id, payload.session_id, report)
@@ -360,7 +381,11 @@ class ReportService:
         session = None if failed_now else await self._repo.get_session(session_id)
         report = None
         if session is not None and session.status == SessionStatus.COMPLETED:
-            report = await self._repo.get_report(session_id)
+            try:
+                report = await self._repo.get_report(session_id)
+            except IncompleteReportError:
+                # 점수 없는 리포트는 발행할 리포트가 아니다 — 리포트 없는 COMPLETED와 같이 처리
+                logger.warning("report has null score, not published", extra=log_extra)
         action = dead_letter_action(
             session.status if session is not None else None,
             failed_now=failed_now,
