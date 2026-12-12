@@ -155,16 +155,15 @@ _INTENT_DEFINITIONS = ", ".join(f"{c.value}={label}" for c, label in INTENT_LABE
 _EMOTION_DEFINITIONS = ", ".join(f"{c.value}={label}" for c, label in EMOTION_LABELS.items())
 # 태그 개수 안내값. 코드 상한(app/scoring/policy.MAX_TAGS_PER_KIND)보다 작게 둬 출력 토큰을 줄인다
 EVALUATION_TAG_HINT = 5
-# 태그 few-shot 문장 목록 (AI Hub 라벨링 데이터의 실제 문장). 3b 모델용으로 짧게 둔다
+# 태그 few-shot 문장 목록 (직접 작성한 예시 문장). 3b 모델용으로 짧게 둔다
 TAG_EXAMPLE_SENTENCES: tuple[str, ...] = (
-    "분쟁이 발생한 상대방과 충분한 대화를 갖는 것이 좋다고 생각을 합니다.",
-    "먼저 영어 능력을 기르기 위해 저는 대학생 시절 유학생 봉사 동아리를 한 경험이 있습니다.",
-    "가구 주문이나 여러 가지 행정 처리 그리고 서류 처리 등 행정 사항이 필요한 여러 가지"
-    " 경험들을 기르며 저는 행정적인 능력을 길러왔다고 생각을 합니다.",
-    "저는 태어나서 지금까지 후회하는 일로 실패가 두려워서 시도조차 못한 일들을 꼽고 싶습니다.",
-    "저에게 맞는 데이터와 그런 내용들을 직관적으로 알려줘서 만족을 했습니다.",
+    "팀원과 의견이 다를 때는 상대의 근거를 끝까지 들어 보려고 합니다.",
+    "학부 시절 교내 신문사에서 2년 동안 기자로 활동했습니다.",
+    "로그 분석에는 주로 SQL과 파이썬 pandas를 사용해 왔습니다.",
+    "그때 마감을 지키지 못한 일이 지금도 아쉽게 남아 있습니다.",
+    "발표가 끝나고 팀 모두가 함께 기뻐했던 순간이 가장 뿌듯했습니다.",
 )
-# 위 문장 목록에 대한 정답 출력 (라벨링 데이터 값)
+# 위 문장 목록에 대한 정답 출력 (예시 문장에 붙인 정답 라벨)
 TAG_EXAMPLE_OUTPUT = (
     '"intents": [{"sentence": 1, "category": "personality"},'
     ' {"sentence": 2, "category": "background"}, {"sentence": 3, "category": "technology"}],'
