@@ -28,6 +28,7 @@ from app.llm.base import (
     ReportRequest,
     ReportResult,
 )
+from tests.contracts import assert_contract
 from tests.integration.kafka_support import (
     WAIT_SECONDS,
     collect,
@@ -240,6 +241,7 @@ async def test_answer_then_completed_produces_report_and_publishes(ctx: Ctx):
 
     assert published.key == str(user_idx).encode()
     body = json.loads(published.value)
+    assert_contract("events/report.generated.schema.json", body)
     assert set(body) == {"eventId", "traceId", "eventType", "occurredAt", "payload"}
     assert body["eventType"] == "REPORT_GENERATED"
     assert body["traceId"] == trace_id
@@ -335,6 +337,7 @@ async def test_report_llm_failure_goes_to_dlq_after_retries_and_fails_session(ct
 
     [failed] = await collect(ctx.bootstrap, "report.generated", for_session(session_idx), count=1)
     body = json.loads(failed.value)
+    assert_contract("events/report.generated.schema.json", body)
     assert body["payload"] == {
         "sessionId": session_idx,
         "userId": user_idx,
