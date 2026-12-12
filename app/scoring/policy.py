@@ -16,7 +16,7 @@ from typing import Any
 
 from app.consumers.events import InvalidEventError
 from app.core.enums import Experience, Occupation, QuestionType
-from app.db.interview_repository import QaLogForScoring, QaLogRow
+from app.db.interview_repository import IncompleteReportError, QaLogForScoring, QaLogRow
 from app.llm.base import (
     AnswerEvaluationRequest,
     EmotionCategory,
@@ -345,6 +345,8 @@ def build_report_request(
     )
 
 
-def score_as_float(value: Decimal | None) -> float | None:
-    """report.generated의 totalScore (JSON number)."""
-    return None if value is None else float(value)
+def score_as_float(value: Decimal) -> float:
+    """report.generated의 totalScore (JSON number). None이면 IncompleteReportError."""
+    if value is None:
+        raise IncompleteReportError("totalScore is null")
+    return float(value)

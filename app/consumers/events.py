@@ -10,7 +10,14 @@ import uuid
 from datetime import datetime, timedelta, timezone
 from enum import StrEnum
 
-from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_serializer
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    ValidationError,
+    field_serializer,
+    model_validator,
+)
 from pydantic.alias_generators import to_camel
 
 from app.core.enums import Experience, Occupation
@@ -71,13 +78,25 @@ class ReportStatus(StrEnum):
 
 
 class ReportGeneratedPayload(_CamelModel):
-    """FAILED이면 report_id·total_score는 None (JSON null로 직렬화된다)."""
+    """COMPLETED면 report_id·total_score가 값, FAILED면 둘 다 None (JSON null로 직렬화된다).
+
+    계약(report.generated JSON Schema의 status별 조건)을 어기는 조합은 만들 수 없다(ValueError).
+    """
 
     session_id: int
     user_id: int
     report_id: int | None
     total_score: float | None
     status: ReportStatus
+
+    @model_validator(mode="after")
+    def _check_status_fields(self) -> "ReportGeneratedPayload":
+        has_values = (self.report_id is not None, self.total_score is not None)
+        if self.status == ReportStatus.COMPLETED and has_values != (True, True):
+            raise ValueError("COMPLETED report.generated requires reportId and totalScore")
+        if self.status == ReportStatus.FAILED and has_values != (False, False):
+            raise ValueError("FAILED report.generated requires null reportId and totalScore")
+        return self
 
 
 class EventEnvelope[P: BaseModel](_CamelModel):

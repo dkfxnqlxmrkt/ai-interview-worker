@@ -5,7 +5,7 @@ from decimal import Decimal
 import pytest
 
 from app.consumers.events import InvalidEventError
-from app.db.interview_repository import QaLogForScoring, QaLogRow
+from app.db.interview_repository import IncompleteReportError, QaLogForScoring, QaLogRow
 from app.llm.base import EmotionCategory, IntentCategory, IntentTag
 from app.questions.policy import ANSWER_MAX_CHARS
 from app.scoring.policy import (
@@ -171,7 +171,13 @@ def test_compute_total_score_empty_raises():
 
 def test_score_as_float():
     assert score_as_float(Decimal("85.50")) == 85.5
-    assert score_as_float(None) is None
+    assert score_as_float(Decimal("0.00")) == 0.0
+
+
+def test_score_as_float_rejects_null_score():
+    """report.generated(COMPLETED)의 totalScore는 null일 수 없다 (AIS-67)."""
+    with pytest.raises(IncompleteReportError):
+        score_as_float(None)
 
 
 # --- LLM 요청 구성 ---
