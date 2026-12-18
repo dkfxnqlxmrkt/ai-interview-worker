@@ -21,6 +21,7 @@ from pydantic import (
 from pydantic.alias_generators import to_camel
 
 from app.core.enums import Experience, Occupation
+from app.core.trace import TRACE_ID_PATTERN
 
 KST = timezone(timedelta(hours=9))
 
@@ -101,7 +102,7 @@ class ReportGeneratedPayload(_CamelModel):
 
 class EventEnvelope[P: BaseModel](_CamelModel):
     event_id: uuid.UUID
-    trace_id: str
+    trace_id: str = Field(pattern=TRACE_ID_PATTERN, max_length=64)
     event_type: EventType
     occurred_at: datetime
     payload: P

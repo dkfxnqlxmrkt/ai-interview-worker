@@ -24,6 +24,7 @@ from app.consumers.events import (
     ReportStatus,
     build_report_generated,
     dump_envelope,
+    parse_envelope,
 )
 from app.consumers.handlers import (
     AnswerSubmittedHandler,
@@ -507,6 +508,37 @@ async def test_processor_invalid_json_goes_to_dlq_without_retry(caplog):
     assert dlq_logs[0].dlqTopic == "interview.completed.dlq"
     assert dlq_logs[0].errorType == "InvalidEventError"
     assert dlq_logs[0].levelname == "ERROR"
+
+
+@pytest.mark.parametrize(
+    "trace_id", ["a" * 65, "trace.id", "trace_id", ""], ids=["65자", "점", "밑줄", "빈값"]
+)
+async def test_processor_invalid_body_trace_id_goes_to_dlq_without_retry(trace_id):
+    """본문 traceId가 `^[A-Za-z0-9-]{1,64}$`를 어기면 계약 위반 → 재시도 없이 DLQ (4-2 1-1)."""
+    events: list = []
+    sleep = RecordingSleep()
+    service = FakeReportService(events)
+    producer = FakeProducer(events)
+    processor = report_processor(service, producer, sleep=sleep)
+    value = json.loads(completed_value())
+    value["traceId"] = trace_id
+    raw = json.dumps(value).encode()
+
+    assert await processor.process(Record(raw)) is Disposition.COMMIT
+
+    assert service.calls == 0
+    assert sleep.delays == []
+    assert producer.sent[0]["topic"] == "interview.completed.dlq"
+    assert producer.sent[0]["headers"][-1] == ("X-Retry-Count", b"0")
+
+
+def test_body_trace_id_accepts_64_chars():
+    value = json.loads(completed_value())
+    value["traceId"] = "A-9" + "a" * 61
+    envelope = parse_envelope(
+        json.dumps(value), InterviewCompletedPayload, EventType.INTERVIEW_COMPLETED
+    )
+    assert envelope.trace_id == value["traceId"]
 
 
 async def test_processor_contract_violation_from_service_skips_retry():

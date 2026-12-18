@@ -17,7 +17,9 @@ TRACE_ID_HEADER = "X-Trace-Id"
 _TRACE_ID_HEADER_BYTES = TRACE_ID_HEADER.lower().encode("latin-1")
 
 # 외부에서 들어온 값은 이 형식일 때만 그대로 쓴다. 로그·응답 헤더 오염을 막는다.
-_VALID_TRACE_ID = re.compile(r"^[A-Za-z0-9._\-]{1,128}$")
+# backend `TraceIdFilter`·Kafka 이벤트 본문 traceId와 같은 형식 (Confluence 4-2 1-1).
+TRACE_ID_PATTERN = r"^[A-Za-z0-9-]{1,64}$"
+_VALID_TRACE_ID = re.compile(TRACE_ID_PATTERN)
 
 _trace_id_var: ContextVar[str | None] = ContextVar("trace_id", default=None)
 

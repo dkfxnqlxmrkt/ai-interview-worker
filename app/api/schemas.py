@@ -53,4 +53,4 @@ class QuestionResponse(CamelModel):
 class ErrorResponse(CamelModel):
     code: str
     message: str
-    trace_id: str | None
+    trace_id: str
