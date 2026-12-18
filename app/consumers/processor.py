@@ -41,7 +41,7 @@ from app.consumers.producer import EventPublisher
 from app.consumers.records import IncomingRecord, build_dlq_record, header_value, peek_ids
 from app.consumers.retry import RetryPolicy, budget_remaining, should_dead_letter
 from app.core.deadline import bind_processing_deadline
-from app.core.trace import bind_trace_id
+from app.core.trace import bind_trace_id, is_valid_trace_id
 
 logger = logging.getLogger(__name__)
 
@@ -99,8 +99,9 @@ class MessageProcessor:
                     record, None, 0, InvalidEventError, DeadLetterReason.INVALID_EVENT, extra
                 )
 
-            # 헤더에 traceId가 없으면 본문 traceId로 로그를 잇는다
-            with bind_trace_id(header_trace_id or envelope.trace_id):
+            # 헤더 traceId가 없거나 형식 위반이면 본문 traceId로 로그를 잇는다 (4-2 1-1)
+            trace_id = header_trace_id if is_valid_trace_id(header_trace_id) else envelope.trace_id
+            with bind_trace_id(trace_id):
                 extra = {
                     **base_extra,
                     "eventId": str(envelope.event_id),
