@@ -14,7 +14,7 @@ AI Worker가 지켜야 하는 외부 계약(API·Kafka·DB)을 Confluence 설계
 
 **기계 검증 원본**은 backend `src/test/resources/contracts/`(JSON Schema 2020-12와 예시, README에 규칙)다. 1장 API·2장 이벤트 본문은 `tests/unit/test_contracts.py`(+ 통합 테스트의 `assert_contract`)가 이 폴더로 검증한다. 계약을 바꿀 때는 원본 문서 → backend 계약 폴더 → 이 레포 순서다(이 레포에서 계약 파일을 만들거나 고치지 않는다).
 
-마지막 동기화: 2026-12-10 (3-1 v5, 3-2 v13, 3-3 v6, 4-2 v2, 4-3 v1)
+마지막 동기화: 2026-12-18 (3-1 v6, 3-2 v16, 3-3 v17, 4-2 v4, 4-3 v2)
 
 ---
 
@@ -23,7 +23,7 @@ AI Worker가 지켜야 하는 외부 계약(API·Kafka·DB)을 Confluence 설계
 - 내부망 전용(k3s ClusterIP, Ingress 없음), 인증 없음. 로컬 주소 `http://localhost:8000`
 - Core API 타임아웃: **연결 2초, 응답 15초**. Core API는 재시도하지 않는다. → Worker는 15초 안에 응답해야 하고, LLM 호출 타임아웃은 그보다 짧게 둔다.
 - Core API는 응답 시간 초과를 `504 AI_WORKER_TIMEOUT`으로, 연결 실패·4xx·5xx·**계약과 다른 응답**(예: 빈 `questionText`)을 `503 AI_WORKER_UNAVAILABLE`로 처리한다. 응답 필드 이름·타입을 바꾸지 않는다.
-- 요청 헤더 `X-Trace-Id`를 받아 `contextvars`에 바인딩하고 로그에 남긴다.
+- 요청 헤더 `X-Trace-Id`를 받아 `contextvars`에 바인딩하고 로그에 남긴다. 없거나 형식(`^[A-Za-z0-9-]{1,64}$`)이 틀리면 받지 않고 16자리 소문자 hex로 새로 만든다. (4-2 문서 1-1, AIS-68)
 
 ### `POST /ai/v1/questions/first`
 
@@ -105,7 +105,8 @@ Core API는 본문을 해석하지 않고 상태 코드로만 처리한다(4xx·
 | `X-Event-Id` | 본문 `eventId`와 같은 UUID |
 | `X-Retry-Count` | 원본 발행 `0`. 재시도를 모두 실패해 DLQ에 적재할 때 `3`. 블로킹 재시도 중에는 바꾸지 않음. DLQ에서 재처리(Replay)할 때는 `0`으로 다시 발행 |
 
-- 비즈니스 로직(멱등성 등)은 **본문의** `eventId`·`traceId`를 쓴다. 헤더는 추적용.
+- 헤더와 본문의 `eventId`·`traceId`는 항상 같아야 한다. 비즈니스 로직(멱등성 등)은 **본문** 값을 쓴다. 헤더는 추적용.
+- 본문 `traceId`도 `^[A-Za-z0-9-]{1,64}$` 형식이다. 어기면 계약 위반으로 재시도 없이 DLQ. (4-2 문서 1-1, AIS-68)
 - 키는 문자열, 값은 UTF-8 JSON. `__TypeId__` 같은 타입 헤더는 없다.
 - `occurredAt`은 오프셋 포함 ISO-8601(`+09:00`).
 - `eventId`: `interview.completed`는 Core API가 재발행할 때마다 새로 만든다(3-3 문서 2-2). `report.generated`는 Worker가 (원본 eventId, status)로 결정적 UUID(uuid5)를 만든다 — 같은 원본 이벤트를 재처리·재발행해도 eventId가 같아 Core API `processed_events`가 중복을 거른다.
@@ -202,8 +203,8 @@ interview_qa_logs  (idx, session_idx, step, question_type, question_text, knowle
                     answer_text, answer_word_count, answer_time_sec,
                     answer_emotions JSONB, answer_intents JSONB, answer_summary, ai_feedback,
                     score DECIMAL(5,2), analysis_status, ...)  -- UNIQUE(session_idx, step)
-interview_reports  (idx, session_idx UNIQUE, total_score DECIMAL(5,2), category_scores JSONB,
-                    overall_feedback TEXT NOT NULL, strengths JSONB, weaknesses JSONB, created_at)
+interview_reports  (idx, session_idx UNIQUE, total_score DECIMAL(5,2) NOT NULL, category_scores JSONB NOT NULL,
+                    overall_feedback TEXT NOT NULL, strengths JSONB NOT NULL, weaknesses JSONB NOT NULL, created_at)
 interview_knowledge (idx, occupation, experience, intent_category, question_text, ideal_answer,
                      answer_summary, embedding vector(768))  -- HNSW vector_cosine_ops
 processed_events   (event_id UUID, consumer_group VARCHAR(100), processed_at) -- PK(event_id, consumer_group)
@@ -211,6 +212,7 @@ processed_events   (event_id UUID, consumer_group VARCHAR(100), processed_at) --
 
 - `knowledge_idx`는 FK가 없는 논리 참조다(ETL `TRUNCATE` 재적재 호환). 없는 idx일 수 있으므로 조회 결과가 비어도 실패하지 않게 한다.
 - `category_scores`: `{"expertise", "logic", "communication", "attitude"}`, 각 0~100. `score`·`total_score`는 0~100, 소수 둘째 자리.
+- V5(3-1 문서 6장, AIS-67): 리포트 네 컬럼 NOT NULL에 CHECK 추가 — `category_scores`는 네 범주가 모두 JSON 숫자인 객체, `strengths`·`weaknesses`는 JSON 배열(빈 배열 허용). 점수 범위(0~100)는 DB가 아니라 Worker 검증(pydantic)과 계약 테스트가 맡는다.
 
 ### 임베딩
 
@@ -229,12 +231,14 @@ processed_events   (event_id UUID, consumer_group VARCHAR(100), processed_at) --
   ```
 - `traceId`는 HTTP `X-Trace-Id` 또는 Kafka 헤더에서 꺼내 `contextvars`로 모든 로그에 붙인다.
 - `dlqTopic` 필드가 있으면 Logstash가 `dlq_error` 태그를 붙인다 → DLQ 적재 로그에만 넣는다.
+- CI(4-2 문서 2장): `develop` 대상 PR은 테스트 워크플로(`test`, 필수 체크)만 돈다(AIS-65). `main` push는 배포 워크플로(테스트 → GHCR 이미지 → gitops `k8s/overlays/prod` 태그 PR, AIS-29).
 
 ## 5. 테스트 기준 (4-3 문서)
 
 - `pytest` + `httpx`: pgvector RAG 검색 결과 매핑, **LLM JSON 파싱 실패 시 예외 처리** 검증
 - DLQ: LLM 504 타임아웃 모킹 시 3회 재시도 후 `*.dlq` 격리 (Testcontainers Kafka)
 - AIS-21 DoD: 직전 문항이 `FOLLOW_UP`이면 `MAIN` 반환 테스트
+- 레포 간 계약 테스트(4-3 문서 1-1, AIS-31): `pytest` + `jsonschema`로 질문 API 응답·오류 응답, 요청 예시 수용, 발행하는 `report.generated`(COMPLETED·FAILED)를 스키마로 검증하고 backend 예시 이벤트를 Consumer가 파싱하는지 본다. 음성 확인(필수 필드 누락·타입 변경·추가 필드는 실패)도 한다. CI는 backend `develop`의 계약 폴더를 읽고, 없으면 실패한다(건너뛰지 않음).
 - AIS-22 DoD: 강제 오류 → 3회 재시도 → DLQ, 세션 `FAILED`·`report.generated(FAILED)` / 마지막 답변과 종료 이벤트 동시 발생 시 누락 없이 리포트 생성
 
 ## 6. 알림 처리 (3-3 문서 5장, Core API)
@@ -249,10 +253,14 @@ processed_events   (event_id UUID, consumer_group VARCHAR(100), processed_at) --
 - **실행 중 호출 선점(AIS-51):** 꼬리질문이 시작되면 실행 중인 채점·리포트 LLM 요청을 취소하고(Ollama도 생성 중단, 실측 확인) 꼬리질문 종료 + quiet 뒤 처음부터 다시 실행한다. 선점은 실패가 아니다(재시도·DLQ 무관, 호출 타임아웃은 시도마다 새로 잼). 남은 처리 예산 − 남은 작업 예약(남은 호출 타임아웃 합 + 남은 호출 수 × 63초) ≥ 재실행 비용 상한(꼬리질문 타임아웃 + quiet + 60초 + 호출 타임아웃: 채점 136초·리포트 196초)일 때만 선점하므로 선점 때문에 예산을 넘지 않는다. 보조 상한 호출당 3회(`LLM_BACKGROUND_MAX_PREEMPTIONS`). 한계(CPU 추론, 지연 증가, 최악 조건 5문항 이상 예산 초과는 기존 한계, 프로세스 내부 조율)는 3-3 문서 6-5 경고 패널.
 - **Ollama `num_batch=64`(AIS-51):** 취소 뒤 Ollama가 처리 중인 묶음을 마칠 때까지 멈추지 않아 묶음을 줄였다(취소 뒤 점유 9.8~13.3초 → 3.4초). 값이 다르면 모델 재로드라 모든 호출에 같은 상수.
 - **대체 본질문 선행 조회(AIS-51):** `/questions/next`가 꼬리질문을 시도할 때 대체용 MAIN 후보 조회(임베딩+pgvector)를 LLM과 동시에 시작하고, 대체 확정 뒤 기존 규칙대로 고른다(꼬리질문 성공 시 취소). CPU 경합 중 대체 지연으로 13초 데드라인 503이 나던 문제 방지. 로그 `fallbackPrefetchReady`·`fallbackWaitMs`.
-- **메시지당 처리 예산:** 첫 시도부터 480초가 지나면 재시도하지 않고 DLQ로 보낸다(분석 타임아웃 10분 안). 선점 재실행 시간도 예산에 포함된다.
+- **메시지당 처리 예산:** 첫 시도부터 480초가 지나면 재시도하지 않고 DLQ로 보낸다(분석 타임아웃 10분 안). 이때 `X-Retry-Count`는 실제 재시도 횟수다. 선점 재실행 시간도 예산에 포함된다. 처리 중에는 그 파티션을 일시 정지하고 poll을 계속해 `max.poll.interval.ms`를 넘기지 않는다.
+- **레이스 가드 대기(3-3 문서 6-2):** 최대 60초, 2초 간격. 문항 저장은 `analysis_status = 'ANALYZING'` 조건부 갱신이라 먼저 저장한 결과만 반영된다. `totalScore`는 채점된 문항 점수 평균(소수 둘째 자리 반올림), 범주 점수·총평·강약점은 LLM이 만든다.
+- **꼬리질문 호출(3-3 문서 6-5):** 타임아웃(11초)은 요청 데드라인(13초)보다 1.5초 이상 짧아야 한다(기동 시 검증). 프롬프트는 최근 문답 2개만 넣고 모범답안을 빼며 출력 128토큰 제한(AIS-50). 채점·리포트의 차례 대기 상한은 60초, 꼬리질문끼리는 선점하지 않는다.
+- **점수 없는 리포트 차단(AIS-67):** 리포트 저장 전 `total_score`·`category_scores`(4개 값)·`strengths`·`weaknesses`가 비었거나, 조회한 리포트에 `total_score`가 없으면 오류로 보고 재시도·DLQ 흐름을 탄다. `report.generated`는 COMPLETED면 `reportId`·`totalScore` 필수, FAILED면 둘 다 `null`일 때만 발행한다.
 - **`report.generated` 발행 정책:**
   - 처리 결과 COMPLETED(신규 생성·FAILED 복구) → COMPLETED 발행. 커밋 후 발행 실패로 재전달되면 같은 eventId로 다시 발행.
   - 처리를 시작할 때 이미 세션이 COMPLETED이고 리포트가 있던 새 이벤트(재발행) → 발행하지 않음(중복 SSE·이메일 방지).
-  - `interview.completed` DLQ 훅: 세션 COMPLETED + 리포트 있음 → COMPLETED 발행(알림 누락 방지) / 세션 없음·IN_PROGRESS·리포트 없는 COMPLETED(정상 흐름에선 생기지 않음) → 발행 안 함 / 그 외 → 세션 FAILED 전환 후 FAILED 발행(Core API 타임아웃 SSE와의 중복은 수용).
+  - `interview.completed` DLQ 훅: 세션 COMPLETED + 리포트 있음 → COMPLETED 발행(알림 누락 방지) / 세션 없음·IN_PROGRESS·리포트 없는 COMPLETED·점수 없는 리포트가 있는 COMPLETED(정상 흐름에선 생기지 않음) → 발행 안 함 / 그 외 → 세션 FAILED 전환 후 FAILED 발행(Core API 타임아웃 SSE와의 중복은 수용).
 - **리포트 워커 직접 채점 실패:** 원인(LLM·DB)과 관계없이 claim한 문항을 `FAILED`로 돌려놓고 재시도한다(ANALYZING으로 남기면 재시도 때 레이스 가드가 그 문항을 다시 기다려 예산을 소모).
+- **태그 검증 실패:** 잘못된 태그 항목만 버리고 점수·피드백은 정상 저장한다. 감정은 점수에 반영하지 않는다.
 - **answer DLQ 훅:** 계약 위반이 아닌 경우에만 문항(`qaLogId` + `sessionId` 일치)을 `FAILED`로 바꾼다.
