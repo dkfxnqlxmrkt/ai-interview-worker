@@ -21,7 +21,7 @@ from fastapi.responses import JSONResponse
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from app.api.schemas import ErrorResponse
-from app.core.trace import get_trace_id
+from app.core.trace import get_trace_id, new_trace_id
 from app.questions.service import KnowledgeNotFoundError
 
 logger = logging.getLogger(__name__)
@@ -44,7 +44,7 @@ class RequestDeadlineExceededError(Exception):
 
 
 def error_response(status_code: int, code: str, message: str) -> JSONResponse:
-    body = ErrorResponse(code=code, message=message, trace_id=get_trace_id())
+    body = ErrorResponse(code=code, message=message, trace_id=get_trace_id() or new_trace_id())
     return JSONResponse(status_code=status_code, content=body.model_dump(by_alias=True))
 
 

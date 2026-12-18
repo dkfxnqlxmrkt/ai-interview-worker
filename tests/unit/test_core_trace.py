@@ -1,5 +1,6 @@
 import re
 
+import pytest
 from fastapi import FastAPI
 from httpx import ASGITransport, AsyncClient
 
@@ -61,3 +62,16 @@ async def test_middleware_generates_when_missing() -> None:
     assert re.fullmatch(r"[0-9a-f]{16}", trace_id)
     assert response.json() == {"traceId": trace_id}
     assert get_trace_id() is None
+
+
+@pytest.mark.parametrize("value", ["a" * 65, "trace.id", "trace_id", "트레이스"])
+def test_bind_trace_id_regenerates_invalid_format(value: str) -> None:
+    """backend `TraceIdFilter`와 같은 형식(영문·숫자·하이픈 1~64자)이 아니면 새로 만든다."""
+    with bind_trace_id(value) as bound:
+        assert re.fullmatch(r"[0-9a-f]{16}", bound)
+
+
+def test_bind_trace_id_keeps_64_chars() -> None:
+    value = "A-9" + "a" * 61
+    with bind_trace_id(value) as bound:
+        assert bound == value
