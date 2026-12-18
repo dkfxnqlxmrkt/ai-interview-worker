@@ -446,6 +446,16 @@ async def test_processor_uses_body_trace_id_without_header():
     assert service.trace_ids == ["body-trace"]
 
 
+@pytest.mark.parametrize("header", [b"trace.h", b"a" * 65, b"  "], ids=["점", "65자", "공백"])
+async def test_processor_uses_body_trace_id_when_header_trace_id_invalid(header):
+    events: list = []
+    service = FakeReportService(events)
+    processor = report_processor(service, FakeProducer(events))
+    record = Record(completed_value(trace_id="body-trace"), headers=[("X-Trace-Id", header)])
+    await processor.process(record)
+    assert service.trace_ids == ["body-trace"]
+
+
 async def test_processor_retries_with_backoff_then_succeeds():
     events: list = []
     sleep = RecordingSleep()

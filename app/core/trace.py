@@ -33,11 +33,14 @@ def get_trace_id() -> str | None:
     return _trace_id_var.get()
 
 
+def is_valid_trace_id(trace_id: str | None) -> bool:
+    """앞뒤 공백을 뺀 값이 `TRACE_ID_PATTERN`에 맞는지. `bind_trace_id`가 그대로 쓰는 조건이다."""
+    return trace_id is not None and _VALID_TRACE_ID.fullmatch(trace_id.strip()) is not None
+
+
 def _normalize(trace_id: str | None) -> str:
-    if trace_id is not None:
-        trace_id = trace_id.strip()
-        if _VALID_TRACE_ID.fullmatch(trace_id):
-            return trace_id
+    if is_valid_trace_id(trace_id):
+        return trace_id.strip()
     return new_trace_id()
 
 

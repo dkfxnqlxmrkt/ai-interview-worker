@@ -1,7 +1,6 @@
 ---
 name: spec-sync
 description: Confluence AIS 설계 문서(3-1, 3-2, 3-3, 4-2, 4-3)를 다시 읽어 .claude/references/contracts.md를 최신 계약으로 갱신한다. 설계 문서가 바뀌었거나 contract-reviewer가 차이를 보고했을 때 사용한다. 사용법 /spec-sync
-disable-model-invocation: true
 ---
 
 # 계약 요약 동기화
