@@ -150,3 +150,18 @@ Git 규칙(브랜치·커밋·PR)은 [CONTRIBUTING.md](CONTRIBUTING.md)에 있�
 ## 이슈 관리
 
 - 이 레포의 에픽은 AIS-13(개인 레이블 `ai-worker`), 하위 작업 AIS-21(FastAPI·RAG·LLM Adapter) → AIS-22(Kafka Consumer·DLQ·레이스 가드). 계약·통합 테스트는 AIS-31.
+
+## graphify
+
+`graphify-out/`에 지식 그래프(god node, 커뮤니티 구조, 파일 간 관계)가 있다.
+
+규칙:
+- `graphify-out/graph.json`이 있으면 코드베이스 질문에서 처음 grep·검색·소스 파일 읽기 전에 그래프를 먼저 쓴다. 코드를 탐색하는 서브에이전트 프롬프트에도 이 규칙을 넣는다.
+  - 구조 조회는 `file:line`을 돌려주는 명령을 쓴다: `graphify def NAME`, `graphify callers NAME` / `graphify callees NAME`(호출자의 호출자는 `--depth 3`), `graphify chain FROM TO`, `graphify importers FILE`, `graphify tests NAME`, `graphify outline FILE`. `callers`는 이미 rg로 교차 확인하므로 grep으로 다시 확인하지 않는다.
+  - 기능이 여러 파일에 걸친 넓은 질문은 `graphify query "<질문>"`, 관계는 `graphify path "<A>" "<B>"`, 특정 개념은 `graphify explain "<개념>"`을 쓴다.
+  - 답이 Markdown 제목 아래에 있으면 `graphify section "<제목>"`으로 그 절만 출력한다(.md를 열지 않는다).
+  - 원본 파일은 이 명령들이 가리킨 줄만 읽는다. 이 명령들은 범위를 좁힌 부분 그래프를 돌려줘서 보통 `GRAPH_REPORT.md`나 grep 결과보다 훨씬 작다.
+- `graphify-out/wiki/index.md`가 있으면 넓은 탐색에는 원본 소스 대신 그것을 쓴다.
+- `graphify-out/GRAPH_REPORT.md`는 넓은 아키텍처 검토나 query·path·explain으로 맥락이 부족할 때만 읽는다.
+- 코드를 고친 뒤 `graphify update .`로 그래프를 최신화한다(AST만, API 비용 없음).
+- `graphify-out/`은 커밋하지 않는다(`.gitignore`). 그래프가 없으면(새 worktree 등) `graphify update .`로 만든다.
