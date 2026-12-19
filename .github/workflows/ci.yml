@@ -1,4 +1,5 @@
 # PR 테스트 CI (AIS-65). 레포 CLAUDE.md "검증 명령"과 같은 명령을 돌린다.
+# develop push에서는 테스트 통과 뒤 GHCR에 이미지를 올린다(AIS-73).
 # 브랜치 보호 필수 체크 이름: test
 # 필수 체크 job에는 paths 필터를 걸지 않는다(문서만 바뀐 PR에서 체크가 안 돌면 병합이 막힌다).
 name: CI
@@ -11,7 +12,8 @@ on:
 
 concurrency:
   group: ci-${{ github.ref }}
-  cancel-in-progress: true
+  # develop push는 취소하지 않는다(이미지 push가 중간에 끊기지 않고 커밋 순서대로 develop 태그가 바뀌게)
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
@@ -92,3 +94,50 @@ jobs:
           HF_HUB_OFFLINE: "1"
           TRANSFORMERS_OFFLINE: "1"
         run: pytest -q --tb=short -rs
+
+  # 로컬 k3d의 ArgoCD Image Updater가 develop 태그의 digest 변경을 보고 배포한다
+  image:
+    name: image
+    needs: test
+    if: github.event_name == 'push' && github.ref == 'refs/heads/develop'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: write
+    env:
+      IMAGE: ghcr.io/dkfxnqlxmrkt/ai-interview-worker
+    steps:
+      - name: worker 체크아웃
+        uses: actions/checkout@v4
+        with:
+          path: ai-interview-worker
+
+      # 레지스트리 캐시(type=registry)는 기본 docker 드라이버에서 쓸 수 없어 buildx 빌더를 만든다
+      - name: Buildx
+        uses: docker/setup-buildx-action@v4
+
+      - name: GHCR 로그인
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      # revision 라벨이 커밋마다 digest를 바꾼다(앱 코드가 같아도 배포된 커밋을 추적할 수 있게).
+      # provenance를 끄면 태그가 이미지 manifest 하나를 바로 가리킨다
+      - name: 이미지 빌드·push
+        uses: docker/build-push-action@v7
+        with:
+          context: ai-interview-worker
+          platforms: linux/amd64
+          push: true
+          provenance: false
+          tags: |
+            ${{ env.IMAGE }}:develop-${{ github.sha }}
+            ${{ env.IMAGE }}:develop
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+          cache-from: type=registry,ref=${{ env.IMAGE }}:buildcache
+          cache-to: type=registry,ref=${{ env.IMAGE }}:buildcache,mode=max
