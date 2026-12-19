@@ -17,7 +17,7 @@ AI 면접 시스템의 AI Worker(FastAPI) 레포지토리. Core API(Spring Boot)
 ## 기술 스택
 
 - Python 3.13, FastAPI, Pydantic v2 / pydantic-settings, uvicorn
-- 패키지 관리: `pip` + `pyproject.toml` (venv `.venv`)
+- 패키지 관리: `pip` + `pyproject.toml`(하한) + `constraints.txt`(간접 의존성까지 고정 버전, 로컬·CI·이미지 공용) (venv `.venv`)
 - DB: PostgreSQL + pgvector, **psycopg3 async(`AsyncConnectionPool`) + raw SQL** (ORM 없음). `localhost:5432` (`ai-interview-infra` docker compose)
 - Kafka (`localhost:9092`, KRaft 단일 브로커), 클라이언트 `aiokafka` (수동 오프셋 커밋, 멱등 Producer)
 - 임베딩: `sentence-transformers` `jhgan/ko-sroberta-multitask` (768차원, data-pipeline과 같은 모델), CPU torch
@@ -30,8 +30,8 @@ AI 면접 시스템의 AI Worker(FastAPI) 레포지토리. Core API(Spring Boot)
 
 ```bash
 python3.13 -m venv .venv && source .venv/bin/activate
-pip install torch --index-url https://download.pytorch.org/whl/cpu   # CPU torch 먼저 (CUDA 휠 방지)
-pip install -e ".[dev]"                     # 의존성 (pyproject.toml)
+pip install -c constraints.txt torch --index-url https://download.pytorch.org/whl/cpu   # CPU torch 먼저 (CUDA 휠 방지)
+pip install -c constraints.txt -e ".[dev]"  # 의존성 (pyproject.toml, 버전은 constraints.txt)
 uvicorn app.main:app --reload --port 8000   # 로컬 실행 (backend AI_WORKER_BASE_URL 기본값이 :8000)
 pytest                                      # 전체 테스트 (llm 마커 제외)
 pytest tests/unit                           # 단위 테스트만 (Docker 불필요)
@@ -70,7 +70,7 @@ pytest tests/unit                       # Docker가 없을 때: 단위 테스트
 
 - 스테이징 제외: `.env*`(`.env.example` 제외), `.venv/`, `__pycache__/`, `.pytest_cache/`, `.ruff_cache/`
 - 같은 커밋에 둘 것
-  - 새 의존성(`pyproject.toml`)과 그것을 처음 쓰는 코드
+  - 새 의존성(`pyproject.toml`, `constraints.txt`)과 그것을 처음 쓰는 코드
   - 프롬프트 템플릿과 그 출력 파싱 코드(`app/llm/`)
 - scope: `app/` 하위 패키지명(`api`, `rag`, `llm`, `consumer`, `scoring`, `db`)이나 영역(`config`, `logging`, `deps`, `claude`)
 

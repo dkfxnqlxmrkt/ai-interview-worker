@@ -2,6 +2,7 @@
 # .env*, .venv, tests/, .git, .idea, .claude, 캐시 등은 모두 빠진다(.env가 이미지에 들어가지 않는다).
 *
 !pyproject.toml
+!constraints.txt
 !app/
 **/__pycache__
 **/*.py[cod]

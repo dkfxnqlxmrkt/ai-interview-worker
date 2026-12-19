@@ -93,6 +93,22 @@ GitHub 저장소 설정 (레포 파일이 아니라 Settings → General → Pul
 - CI(GitHub Actions `.github/workflows/ci.yml`, 체크 이름 `test`)에서 `ruff format --check`, `ruff check`, `pytest`가 실패하면 `develop` 병합이 막힌다(필수 체크).
 - 커밋 전에 `ruff format . && ruff check --fix .`로 포맷을 적용한다.
 
+## 의존성 버전
+
+`pyproject.toml`에는 직접 의존성의 하한만, `constraints.txt`에는 개발용·간접 의존성까지 실제 설치 버전을 적는다. 로컬·CI·이미지가 모두 `pip install -c constraints.txt`로 설치한다. 의존성을 추가하거나 버전을 올리는 절차:
+
+1. 새 의존성이면 `pyproject.toml`에 추가한다.
+2. `.venv`를 현재 고정 버전에 맞춘다(설치 명령은 `CLAUDE.md` "주요 명령어").
+3. 올릴 패키지만 `-c` 없이 설치한다. torch는 CPU 인덱스에서만 받는다(CUDA 휠 방지).
+   ```bash
+   pip install -U <패키지>                                                  # 새 의존성은 pip install -e ".[dev]"
+   pip install -U torch --index-url https://download.pytorch.org/whl/cpu   # torch를 올릴 때
+   ```
+4. `pip check && pip freeze --exclude-editable > constraints.txt` 실행 후 `git diff constraints.txt`로 의도한 패키지만 바뀌었는지 확인한다.
+5. 검증 명령과 `docker build`를 통과시킨 뒤 PR을 만든다.
+
+CI의 "의존성 고정 확인" 단계는 설치 결과가 `constraints.txt`와 한 줄이라도 다르면 실패한다.
+
 ## 보안
 
 - 비밀번호, API Key, Secret 등 민감 정보는 커밋하지 않고 환경변수로 주입한다.

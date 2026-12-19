@@ -6,12 +6,12 @@
 
 | 단계 | 내용 |
 | --- | --- |
-| `builder` | `python:3.13-slim`, `/opt/venv`에 CPU 전용 torch(`download.pytorch.org/whl/cpu`) → `pyproject.toml` 런타임 의존성 설치 |
+| `builder` | `python:3.13-slim`, `/opt/venv`에 CPU 전용 torch(`download.pytorch.org/whl/cpu`) → `pyproject.toml` 런타임 의존성 설치. 버전은 `constraints.txt`로 고정하고, 거기 없는 패키지가 설치되면 빌드가 실패한다 |
 | `model` | 임베딩 모델 `jhgan/ko-sroberta-multitask`를 `HF_HOME=/opt/hf`에 받고, 오프라인 로드(768차원)를 확인 |
 | `runtime` | venv·모델 캐시·`app/`만 복사. 비루트 `app`(uid 10001)으로 `uvicorn app.main:app --host 0.0.0.0 --port 8000` |
 
 - 런타임은 `HF_HUB_OFFLINE=1`·`TRANSFORMERS_OFFLINE=1`이다. 기동할 때 HuggingFace Hub에 요청하지 않는다. (로그의 `Could not reach the Hub ... offline mode is enabled` WARNING은 오프라인 모드 안내이며 요청은 나가지 않는다)
-- `.dockerignore`는 허용 목록(`pyproject.toml`, `app/`)이다. `.env*`·`.venv`·`tests/`·`.git` 등은 빌드 컨텍스트에 들어가지 않는다.
+- `.dockerignore`는 허용 목록(`pyproject.toml`, `constraints.txt`, `app/`)이다. `.env*`·`.venv`·`tests/`·`.git` 등은 빌드 컨텍스트에 들어가지 않는다.
 - Ollama는 이미지에 없다. `OLLAMA_BASE_URL`로 외부 Ollama에 연결한다.
 - `HEALTHCHECK`는 `GET /health`를 부른다(k8s는 이를 쓰지 않으므로 매니페스트에 probe를 따로 둔다).
 - 모델을 바꾸려면 `--build-arg EMBEDDING_MODEL_NAME=...`과 실행 시 `EMBEDDING_MODEL_NAME`을 같이 바꾼다(지식 베이스 적재 모델과 같아야 한다).
