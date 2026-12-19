@@ -1,6 +1,6 @@
 # 컨테이너 이미지 빌드·실행
 
-`Dockerfile`(레포 루트)로 AI Worker 이미지를 만든다(AIS-43). k3s 배포(AIS-27)·CI 이미지 빌드(AIS-29)가 이 이미지를 쓴다.
+`Dockerfile`(레포 루트)로 AI Worker 이미지를 만든다(AIS-43). k3s 배포(AIS-27)와 CI 이미지 빌드(`develop` 이미지 AIS-73, 운영 이미지 AIS-29)가 이 Dockerfile을 쓴다.
 
 ## 구성
 
@@ -21,6 +21,23 @@
 ```bash
 docker build -t ai-interview-worker:local .
 ```
+
+## CI 이미지와 로컬 k3d 자동 배포
+
+`develop`에 병합하면 로컬 k3d까지 사람 손 없이 배포된다(AIS-73). 운영 이미지·배포는 AIS-29 범위다.
+
+1. `develop` push → CI(`.github/workflows/ci.yml`)의 `test` 통과 → `image` job이 이미지를 빌드해 GHCR에 올린다. PR에서는 올리지 않는다.
+2. 로컬 k3d의 ArgoCD Image Updater가 `develop` 태그의 digest 변경을 보고 새 이미지를 배포한다.
+
+| 태그 (`ghcr.io/dkfxnqlxmrkt/ai-interview-worker`) | 용도 |
+| --- | --- |
+| `develop` | 최신 `develop` 이미지. Image Updater가 추적한다 |
+| `develop-<git sha>` | 같은 이미지의 커밋 추적용 태그(전체 sha) |
+| `buildcache` | CI 빌드 캐시. 실행용 이미지가 아니다 |
+
+- 패키지가 공개라 로그인 없이 받는다: `docker pull ghcr.io/dkfxnqlxmrkt/ai-interview-worker:develop`
+- 이미지가 어느 커밋인지는 `org.opencontainers.image.revision` 라벨로 확인한다. 이 라벨 때문에 앱 코드가 같아도 커밋마다 digest가 달라진다.
+- 클러스터 설치, 배포 확인, 되돌리기는 gitops 레포 `docs/deploy.md`를 따른다.
 
 ## 실행
 
