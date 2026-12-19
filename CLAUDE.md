@@ -63,6 +63,7 @@ pytest tests/unit                       # Docker가 없을 때: 단위 테스트
 - Python 코드 변경이 없으면(문서·`.claude/` 설정만) `ruff check .`만 돌린다.
 - 통합 테스트는 Docker가 실행 중이어야 한다. Docker 없이 단위 테스트만 돌렸으면 PR 본문에 그렇게 적는다.
 - **CI**(GitHub Actions, `.github/workflows/ci.yml`): `develop` 대상 PR과 `develop` push마다 위 명령(`ruff format --check`·`ruff check`·`pytest`, 통합 테스트 포함)을 돌린다. 체크 이름은 `test`이고 `develop` 브랜치 보호의 필수 체크라 실패하면 병합할 수 없다. backend 레포(`develop`)를 나란히 checkout해 Flyway SQL을 읽고, 임베딩 모델은 `actions/cache`로 캐시한다. 실제 LLM(`llm` 마커)은 돌리지 않는다. 필수 체크라 job에 `paths` 필터를 걸지 않는다.
+  - `develop` push에서는 `test` 통과 뒤 `image` job이 GHCR에 `ghcr.io/dkfxnqlxmrkt/ai-interview-worker:develop`·`:develop-<git sha>`를 올린다(같은 이미지, 캐시는 `:buildcache`). PR에서는 돌지 않는다.
 - 테스트 출력은 짧게 본다: 기본 `pytest -q --tb=short`, 실패 재확인은 `pytest -q --lf -x`, 범위를 아는 경우 파일·`-k`로 좁힌다. 통과한 테스트 로그나 긴 출력은 `| tail -30` 등으로 자른다.
 
 ## 커밋 규칙
