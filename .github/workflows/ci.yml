@@ -64,13 +64,19 @@ jobs:
         with:
           python-version: "3.13"
           cache: pip
-          cache-dependency-path: ai-interview-worker/pyproject.toml
+          cache-dependency-path: |
+            ai-interview-worker/pyproject.toml
+            ai-interview-worker/constraints.txt
 
       # CPU torch를 먼저 설치한다(sentence-transformers가 CUDA 휠을 끌어오지 않게)
       - name: 의존성 설치
         run: |
-          pip install torch --index-url https://download.pytorch.org/whl/cpu
-          pip install -e ".[dev]"
+          pip install -c constraints.txt torch --index-url https://download.pytorch.org/whl/cpu
+          pip install -c constraints.txt -e ".[dev]"
+
+      # 고정되지 않았거나 더 이상 쓰지 않는 패키지가 있으면 실패한다. 올리는 절차: CONTRIBUTING.md
+      - name: 의존성 고정 확인
+        run: pip freeze --exclude-editable | diff constraints.txt -
 
       - name: 포맷·린트 (ruff)
         run: ruff format --check . && ruff check .

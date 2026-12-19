@@ -13,12 +13,16 @@ ENV PIP_NO_CACHE_DIR=1 \
 RUN python -m venv /opt/venv
 ENV PATH="/opt/venv/bin:$PATH"
 # CPU 전용 torch를 먼저 설치한다. 뒤의 sentence-transformers가 CUDA 휠을 끌어오지 않는다
-RUN pip install torch --index-url https://download.pytorch.org/whl/cpu
+# 버전은 간접 의존성까지 constraints.txt로 고정한다(CI·로컬과 같은 파일)
+COPY constraints.txt /tmp/constraints.txt
+RUN pip install -c /tmp/constraints.txt torch --index-url https://download.pytorch.org/whl/cpu
 # pyproject.toml의 런타임 의존성만 설치한다(app/ 변경이 이 레이어 캐시를 깨지 않게)
 COPY pyproject.toml /tmp/pyproject.toml
 RUN python -c "import tomllib; deps = tomllib.load(open('/tmp/pyproject.toml', 'rb'))['project']['dependencies']; open('/tmp/requirements.txt', 'w').write('\n'.join(deps))" \
-    && pip install -r /tmp/requirements.txt \
+    && pip install -c /tmp/constraints.txt -r /tmp/requirements.txt \
     && python -c "import torch; assert not torch.cuda.is_available() and '+cpu' in torch.__version__, torch.__version__"
+# constraints.txt에 없는 패키지가 설치됐으면 출력하고 실패한다
+RUN ! pip freeze | grep -vxFf /tmp/constraints.txt
 
 FROM builder AS model
 ARG EMBEDDING_MODEL_NAME=jhgan/ko-sroberta-multitask

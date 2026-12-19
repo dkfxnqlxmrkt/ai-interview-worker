@@ -22,7 +22,7 @@
     },
     {
       "title": "빌드·의존성",
-      "pattern": "^(pyproject\\.toml|requirements[^/]*\\.txt|uv\\.lock|Dockerfile|Jenkinsfile)$"
+      "pattern": "^(pyproject\\.toml|(requirements|constraints)[^/]*\\.txt|uv\\.lock|Dockerfile|Jenkinsfile)$"
     },
     {
       "title": "스키마·DDL (이 레포에 있으면 안 됨)",
