@@ -14,7 +14,7 @@ AI Worker가 지켜야 하는 외부 계약(API·Kafka·DB)을 Confluence 설계
 
 **기계 검증 원본**은 backend `src/test/resources/contracts/`(JSON Schema 2020-12와 예시, README에 규칙)다. 1장 API·2장 이벤트 본문은 `tests/unit/test_contracts.py`(+ 통합 테스트의 `assert_contract`)가 이 폴더로 검증한다. 계약을 바꿀 때는 원본 문서 → backend 계약 폴더 → 이 레포 순서다(이 레포에서 계약 파일을 만들거나 고치지 않는다).
 
-마지막 동기화: 2026-12-18 (3-1 v6, 3-2 v16, 3-3 v17, 4-2 v4, 4-3 v2)
+마지막 동기화: 2026-12-21 (3-1 v7, 3-2 v21, 3-3 v19, 4-2 v6, 4-3 v2)
 
 ---
 
@@ -29,12 +29,15 @@ AI Worker가 지켜야 하는 외부 계약(API·Kafka·DB)을 Confluence 설계
 
 ```json
 // 요청
-{ "occupation": "ICT", "experience": "EXPERIENCED" }
+{ "occupation": "ICT", "experience": "EXPERIENCED", "previousQuestions": ["..."] }
 // 응답 200
 { "questionType": "MAIN", "questionText": "...", "knowledgeId": 8812 }
 ```
 
 pgvector에서 직군·경력으로 필터링해 첫 질문을 고른다.
+
+- `previousQuestions`(AIS-83): 지난 면접의 본질문 원문. 필수, 없으면 `[]`. 같은 사용자·직군·경력의 다른 세션에서 나온 `MAIN` 문항이며 중복 없이 가장 최근에 나온 순서다. 본질문을 고를 때 제외한다.
+- **새 질문이 없을 때**(`/next`의 본질문·대체 본질문도 같음): `previousQuestions` 전체 제외 → 앞쪽(최근) 절반(홀수면 올림)만 제외 → 제외하지 않음 순서로 다시 고른다. 같은 면접에서 이미 낸 질문은 항상 제외한다. 그래도 없으면 `KNOWLEDGE_NOT_FOUND`.
 
 ### `POST /ai/v1/questions/next`
 
@@ -45,7 +48,8 @@ pgvector에서 직군·경력으로 필터링해 첫 질문을 고른다.
   "nextStep": 2, "maxQuestions": 5,
   "qaHistory": [
     { "step": 1, "questionType": "MAIN", "questionText": "...", "answerText": "..." }
-  ]
+  ],
+  "previousQuestions": ["..."]
 }
 // 응답 200
 { "questionType": "FOLLOW_UP", "questionText": "...", "knowledgeId": 8812 }
@@ -55,6 +59,7 @@ pgvector에서 직군·경력으로 필터링해 첫 질문을 고른다.
 - 최대 문항 수 검사는 Core API가 한다. `maxQuestions`·`nextStep`은 남은 문항에 맞춰 질문을 고르는 참고값이다. (기본 5문항에서 본질문 최소 3개)
 - `knowledgeId`: 근거 `interview_knowledge.idx`. 꼬리질문은 **직전 본질문의 값**, 근거가 없으면 `null`.
 - `answerText`가 빈 문자열이면 무응답이다.
+- `previousQuestions`: `/first`와 같다. 현재 세션의 문항은 들어 있지 않다(`qaHistory`로 제외). 꼬리질문 생성 실패로 대신 내는 본질문에도 적용한다.
 
 ### Worker 오류 응답 (3-2 문서 3-3)
 
@@ -161,7 +166,7 @@ Core API와 같은 PostgreSQL을 쓴다. **스키마는 backend Flyway가 원본
 | `interview_sessions` | `status → FAILED` | `interview.completed` DLQ 적재 시 |
 | `processed_events` | `(event_id, 자기 consumer_group)` | 각 Consumer |
 
-Core API 소유(쓰지 않음): 세션 생성·`IN_PROGRESS → ANALYZING`·`finished_at`, 문항 질문 행(`question_*`, `knowledge_idx`), 답변(`answer_text`, `answer_word_count`, `answer_time_sec`), `SKIPPED` 처리, 분석 타임아웃 `FAILED`.
+Core API 소유(쓰지 않음): 세션 생성·`IN_PROGRESS → ANALYZING`·`IN_PROGRESS → NO_ANSWER`·`finished_at`, 문항 질문 행(`question_*`, `knowledge_idx`), 답변(`answer_text`, `answer_word_count`, `answer_time_sec`), `SKIPPED` 처리, 분석 타임아웃 `FAILED`.
 
 ### `answer_intents`·`answer_emotions` JSON 형식 (3-3 문서 6-6, AIS-46)
 
@@ -183,17 +188,20 @@ AI Hub 라벨링 데이터의 `answer.intent`·`answer.emotion`과 같은 형식
 
 ```text
 세션: IN_PROGRESS ──finish──▶ ANALYZING ──리포트 저장──▶ COMPLETED
-                                 │  ▲                      ▲
-              DLQ 적재 / 타임아웃  ▼  │ finish 재호출          │ 늦게 성공한 리포트
-                               FAILED ─────────────────────┘
+          │                      │  ▲                      ▲
+          │   DLQ 적재 / 타임아웃  ▼  │ finish 재호출          │ 늦게 성공한 리포트
+          │                    FAILED ─────────────────────┘
+          └──finish(내용 있는 답변 없음)──▶ NO_ANSWER (최종, 리포트 없음)
 
 문항(analysis_status): PENDING ─▶ ANALYZING ─▶ COMPLETED | FAILED
                        PENDING(미답변) ──finish──▶ SKIPPED
 ```
 
+- `NO_ANSWER`(AIS-80): 내용이 있는 답변이 없으면 Core API가 이 상태로 끝내고 `interview.completed`를 발행하지 않는다. 이미 제출된 빈 답변의 `answer.submitted` 채점은 그대로 한다.
+- `ABANDONED`(AIS-82): 24시간이 지난 `IN_PROGRESS` 세션을 Core API가 응답할 때만 계산하는 값이다. DB `status`는 `IN_PROGRESS` 그대로다.
 - 상태 변경은 **조건부 갱신**(`UPDATE ... WHERE status = :expected`)으로 해서 동시 요청 시 한쪽만 성공하게 한다.
 - **분석 타임아웃 (3-3 문서 4-4):** Core API 스케줄러가 1분마다 `ANALYZING`이고 `finished_at`부터 10분이 지난 세션을 `FAILED`로 바꾸고 SSE `REPORT_FAILED`를 보낸다. 재발행하면 `finished_at`이 갱신돼 다시 센다. 리포트 생성은 그 안에 끝나야 한다.
-- **`finish` 재호출 (3-3 문서 4-3):** `ANALYZING`이면 `finished_at`부터 1분(`app.interview.reanalysis-interval`)이 지났을 때만 `finished_at`을 갱신하고 `interview.completed`를 새 eventId로 재발행한다. `FAILED`면 `ANALYZING`으로 바꾸고 재발행. `COMPLETED`면 409. 따라서 처리가 1분을 넘으면 같은 세션 이벤트가 파티션에 더 쌓일 수 있다.
+- **`finish` 재호출 (3-3 문서 4-3):** `ANALYZING`이면 `finished_at`부터 1분(`app.interview.reanalysis-interval`)이 지났을 때만 `finished_at`을 갱신하고 `interview.completed`를 새 eventId로 재발행한다. `FAILED`면 `ANALYZING`으로 바꾸고 재발행. `COMPLETED`·`NO_ANSWER`·`ABANDONED`면 409. 따라서 처리가 1분을 넘으면 같은 세션 이벤트가 파티션에 더 쌓일 수 있다.
 
 ### 주요 테이블 (Worker 관련 컬럼)
 
@@ -231,7 +239,7 @@ processed_events   (event_id UUID, consumer_group VARCHAR(100), processed_at) --
   ```
 - `traceId`는 HTTP `X-Trace-Id` 또는 Kafka 헤더에서 꺼내 `contextvars`로 모든 로그에 붙인다.
 - `dlqTopic` 필드가 있으면 Logstash가 `dlq_error` 태그를 붙인다 → DLQ 적재 로그에만 넣는다.
-- CI(4-2 문서 2장): `develop` 대상 PR은 테스트 워크플로(`test`, 필수 체크)만 돈다(AIS-65). `main` push는 배포 워크플로(테스트 → GHCR 이미지 → gitops `k8s/overlays/prod` 태그 PR, AIS-29).
+- CI(4-2 문서 2장): `develop` 대상 PR은 테스트 워크플로(`test`, 필수 체크)만 돈다(AIS-65). `develop` push는 테스트 뒤 GHCR에 이미지를 올려 로컬 k3d에 자동 배포한다(AIS-73). `main` push는 배포 워크플로(테스트 → GHCR 이미지 → gitops `k8s/overlays/prod` 태그 PR, AIS-29).
 
 ## 5. 테스트 기준 (4-3 문서)
 

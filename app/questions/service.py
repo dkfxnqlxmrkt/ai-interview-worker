@@ -1,6 +1,8 @@
 """질문 선택 서비스. `/ai/v1/questions/first`·`/next`의 비즈니스 로직.
 
 - 본질문: 지식 베이스 `question_text` 원문 그대로, `knowledge_id = item.idx`.
+- 지난 면접 질문(`previous_questions`)은 본질문을 고르는 모든 경로(첫 질문·본질문·대체)에서 뺀다.
+  남은 질문이 없으면 `exclusion_stages` 순서로 푼다. (AIS-83)
 - 꼬리질문: 직전 본질문의 근거 지식(`find_by_question_text`)을 찾아 LLM으로 생성.
   `knowledge_id`는 그 근거의 idx, 없으면 None.
 - LLM 실패(`LLMError`)는 본질문으로 대체한다. 5xx를 내지 않는다.
@@ -30,6 +32,7 @@ from app.core.enums import Experience, Occupation, QuestionType
 from app.llm.base import FollowUpRequest, LLMAdapter, LLMError, QaTurn
 from app.questions.policy import (
     decide_question_type,
+    exclusion_stages,
     is_no_answer,
     sort_history,
     truncate_answer,
@@ -107,12 +110,12 @@ class QuestionService:
         self._rng = rng or random.Random()
 
     async def first_question(
-        self, occupation: Occupation, experience: Experience
+        self,
+        occupation: Occupation,
+        experience: Experience,
+        previous_questions: Sequence[str] = (),
     ) -> QuestionResult:
-        item = await self._repository.pick_random(occupation, experience)
-        if item is None:
-            raise KnowledgeNotFoundError(occupation, experience)
-        return _main_result(item)
+        return await self._select_main(occupation, experience, [], previous_questions)
 
     async def next_question(
         self,
@@ -121,20 +124,23 @@ class QuestionService:
         next_step: int,
         max_questions: int,
         qa_history: Sequence[QaTurn],
+        previous_questions: Sequence[str] = (),
     ) -> QuestionResult:
         history = sort_history(qa_history)
         if not history:
-            return await self.first_question(occupation, experience)
+            return await self.first_question(occupation, experience, previous_questions)
 
         question_type = decide_question_type(history, next_step, max_questions)
         if question_type == QuestionType.MAIN:
-            return await self._select_main(occupation, experience, history)
+            return await self._select_main(occupation, experience, history, previous_questions)
         # decide_question_type이 FOLLOW_UP을 고른 경우 마지막 문항은 항상 MAIN이다.
         if history[-1].question_type != QuestionType.MAIN:  # 방어: 꼬리 연속 금지
-            return await self._select_main(occupation, experience, history)
+            return await self._select_main(occupation, experience, history, previous_questions)
 
         # 대체용 본질문 후보 조회를 LLM 호출과 동시에 시작한다(추측 실행)
-        prefetch = asyncio.create_task(self._fetch_main_candidates(occupation, experience, history))
+        prefetch = asyncio.create_task(
+            self._fetch_main_candidates(occupation, experience, history, previous_questions)
+        )
         prefetch.add_done_callback(_retrieve_result)
         try:
             try:
@@ -193,9 +199,12 @@ class QuestionService:
         occupation: Occupation,
         experience: Experience,
         history: list[QaTurn],
+        previous_questions: Sequence[str],
     ) -> QuestionResult:
-        """이미 낸 질문을 빼고 마지막 답변과 가까운 본질문을 고른다."""
-        candidates = await self._fetch_main_candidates(occupation, experience, history)
+        """이미 낸 질문을 빼고 본질문을 고른다. 마지막 답변이 있으면 그와 가까운 질문을 고른다."""
+        candidates = await self._fetch_main_candidates(
+            occupation, experience, history, previous_questions
+        )
         return self._choose_main(occupation, experience, candidates)
 
     async def _fetch_main_candidates(
@@ -203,26 +212,37 @@ class QuestionService:
         occupation: Occupation,
         experience: Experience,
         history: list[QaTurn],
+        previous_questions: Sequence[str],
     ) -> _MainCandidates:
-        """본질문 후보 조회(I/O만, rng 미사용). 유사도 후보가 없으면 무작위 1건을 읽는다."""
-        exclude = list(dict.fromkeys(turn.question_text for turn in history))
-        last_answer = history[-1].answer_text if history else ""
+        """본질문 후보 조회(I/O만, rng 미사용). 후보가 나올 때까지 제외 목록을 단계별로 푼다.
 
-        if not is_no_answer(last_answer):
-            embedding = await self._embedder.embed(truncate_answer(last_answer))
-            similar = await self._repository.search_similar(
-                embedding,
-                occupation,
-                experience,
-                exclude_question_texts=exclude,
-                limit=self._candidate_limit,
-            )
-            if similar:
-                return _MainCandidates(similar=list(similar), random_item=None)
-        item = await self._repository.pick_random(
-            occupation, experience, exclude_question_texts=exclude
+        단계마다 유사도 후보를 먼저 찾고, 없으면 무작위 1건을 읽는다. 답변 임베딩은 한 번만 한다.
+        """
+        last_answer = history[-1].answer_text if history else ""
+        embedding = (
+            None
+            if is_no_answer(last_answer)
+            else await self._embedder.embed(truncate_answer(last_answer))
         )
-        return _MainCandidates(similar=[], random_item=item)
+        asked = [turn.question_text for turn in history]
+
+        for exclude in exclusion_stages(asked, previous_questions):
+            if embedding is not None:
+                similar = await self._repository.search_similar(
+                    embedding,
+                    occupation,
+                    experience,
+                    exclude_question_texts=exclude,
+                    limit=self._candidate_limit,
+                )
+                if similar:
+                    return _MainCandidates(similar=list(similar), random_item=None)
+            item = await self._repository.pick_random(
+                occupation, experience, exclude_question_texts=exclude
+            )
+            if item is not None:
+                return _MainCandidates(similar=[], random_item=item)
+        return _MainCandidates(similar=[], random_item=None)
 
     def _choose_main(
         self, occupation: Occupation, experience: Experience, candidates: _MainCandidates

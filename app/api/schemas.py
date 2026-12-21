@@ -18,6 +18,7 @@ class CamelModel(BaseModel):
 class FirstQuestionRequest(CamelModel):
     occupation: Occupation
     experience: Experience
+    previous_questions: list[str]  # 지난 면접의 본질문 원문, 최근 순. 없으면 []
 
 
 class QaHistoryItem(CamelModel):
@@ -42,6 +43,7 @@ class NextQuestionRequest(CamelModel):
     next_step: int
     max_questions: int
     qa_history: list[QaHistoryItem]
+    previous_questions: list[str]  # 현재 세션 문항은 없다(qa_history에 있음)
 
 
 class QuestionResponse(CamelModel):

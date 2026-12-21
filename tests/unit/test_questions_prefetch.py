@@ -125,7 +125,9 @@ async def test_fallback_uses_prefetched_main_identical_to_legacy_fallback(error)
         result = await service.next_question(OCC, EXP, 2, 5, HISTORY)
 
         # 기존 대체 경로: 같은 rng 시드로 LLM 실패 뒤 _select_main을 부른 결과
-        legacy = await _service(FakeLLMAdapter(), seed=seed)._select_main(OCC, EXP, list(HISTORY))
+        legacy = await _service(FakeLLMAdapter(), seed=seed)._select_main(
+            OCC, EXP, list(HISTORY), ()
+        )
         assert (result.question_type, result.question_text, result.knowledge_id) == (
             legacy.question_type,
             legacy.question_text,
@@ -147,6 +149,30 @@ async def test_fallback_to_random_when_no_similar_candidates_matches_legacy():
     assert result.question_text == "질문 2"  # pick_random(질문 1 제외)의 첫 행
     assert result.knowledge_id == 2
     assert repo.pick_calls == [["질문 1"]]
+
+
+@pytest.mark.parametrize(
+    ("previous", "expected_excludes", "expected"),
+    [
+        # 1단계: 지난 질문을 모두 빼도 질문 5가 남는다
+        (["질문 2", "질문 3", "질문 4"], [["질문 1", "질문 2", "질문 3", "질문 4"]], {"질문 5"}),
+        # 2단계: 최근 절반(2·3)만 빼고 다시 고른다
+        (
+            ["질문 2", "질문 3", "질문 4", "질문 5"],
+            [["질문 1", "질문 2", "질문 3", "질문 4", "질문 5"], ["질문 1", "질문 2", "질문 3"]],
+            {"질문 4", "질문 5"},
+        ),
+    ],
+)
+async def test_fallback_excludes_previous_questions(previous, expected_excludes, expected):
+    embedder = FakeEmbedder()
+    repo = FakeRepository(_items())
+    service = _service(SlowLLM(error=LLMTimeoutError("t")), embedder=embedder, repo=repo)
+    result = await service.next_question(OCC, EXP, 2, 5, HISTORY, previous)
+    assert result.fallback is True
+    assert result.question_text in expected
+    assert [call["exclude"] for call in repo.search_calls] == expected_excludes
+    assert embedder.texts == ["제 경험은"]  # 단계가 늘어도 임베딩은 한 번
 
 
 async def test_follow_up_success_cancels_prefetch_and_returns_connection():
@@ -191,7 +217,7 @@ async def test_slow_embedding_overlaps_llm_timeout():
     legacy_started = time.perf_counter()
     await asyncio.sleep(llm_timeout)
     await _service(FakeLLMAdapter(), embedder=SlowEmbedder(embed_delay))._select_main(
-        OCC, EXP, list(HISTORY)
+        OCC, EXP, list(HISTORY), ()
     )
     legacy_elapsed = time.perf_counter() - legacy_started
 

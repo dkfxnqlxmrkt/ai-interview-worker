@@ -12,6 +12,7 @@ from app.llm.ollama import OllamaAdapter
 from app.questions.policy import (
     ANSWER_MAX_CHARS,
     decide_question_type,
+    exclusion_stages,
     required_main_count,
 )
 from app.questions.service import KnowledgeNotFoundError, QuestionService
@@ -236,6 +237,83 @@ async def test_llm_fallback_raises_when_no_knowledge_left() -> None:
     llm.fail_next(LLMTimeoutError("t"))
     with pytest.raises(KnowledgeNotFoundError):
         await service.next_question(OCC, EXP, 2, 5, [_turn(1, M, "질문 1")])
+
+
+# --- 지난 면접 질문 제외 (AIS-83) ---
+
+
+@pytest.mark.parametrize(
+    ("asked", "previous", "expected"),
+    [
+        (["a"], [], [["a"]]),
+        ([], ["p1"], [["p1"], []]),  # 1개면 절반(올림)도 1개라 2단계가 1단계와 같다
+        (["a"], ["p1", "p2"], [["a", "p1", "p2"], ["a", "p1"], ["a"]]),
+        ([], ["p1", "p2", "p3"], [["p1", "p2", "p3"], ["p1", "p2"], []]),  # 홀수면 올림
+        (["a", "p1"], ["p1", "p2"], [["a", "p1", "p2"], ["a", "p1"]]),  # 겹쳐도 중복 없음
+    ],
+)
+def test_exclusion_stages(asked, previous, expected) -> None:
+    assert exclusion_stages(asked, previous) == expected
+
+
+@pytest.mark.parametrize(
+    ("previous", "expected", "pick_calls"),
+    [
+        (["질문 1"], "질문 2", 1),  # 1단계: 안 나온 질문
+        (["질문 1", "질문 2", "질문 3"], "질문 3", 2),  # 2단계: 최근 2개만 제외
+    ],
+)
+async def test_first_question_excludes_previous(previous, expected, pick_calls) -> None:
+    service, repo, embedder, _ = _service([_item(i) for i in range(1, 4)])
+    result = await service.first_question(OCC, EXP, previous)
+    assert result.question_text == expected
+    assert len(repo.pick_calls) == pick_calls
+    assert embedder.texts == []
+
+
+async def test_first_question_drops_all_previous_when_nothing_left() -> None:
+    service, repo, _, _ = _service([_item(1)])
+    result = await service.first_question(OCC, EXP, ["질문 1", "지금은 없는 질문"])
+    assert result.question_text == "질문 1"
+    assert repo.pick_calls[-1] == []
+
+
+@pytest.mark.parametrize("answer", ["답변", ""])
+@pytest.mark.parametrize(
+    ("previous", "allowed", "stage_count"),
+    [
+        (["질문 2", "질문 3"], {"질문 4"}, 1),
+        (["질문 4", "질문 2", "질문 3"], {"질문 3"}, 2),
+        # 최근 절반이 남은 질문을 모두 덮으면 같은 면접 질문만 제외한다
+        (["질문 2", "질문 3", "질문 4", "x", "y"], {"질문 2", "질문 3", "질문 4"}, 3),
+    ],
+)
+async def test_main_question_stages(previous, allowed, stage_count, answer) -> None:
+    service, repo, embedder, _ = _service([_item(i) for i in range(1, 5)])
+    history = [_turn(1, M, "질문 1"), _turn(2, F, "꼬리", answer)]
+    result = await service.next_question(OCC, EXP, 3, 5, history, previous)
+    assert result.question_text in allowed
+    if answer:  # 모든 단계에서 유사도 선택을 유지하고 임베딩은 한 번만 한다
+        assert len(repo.search_calls) == stage_count
+        assert embedder.texts == [answer]
+    else:
+        assert len(repo.pick_calls) == stage_count
+        assert embedder.texts == []
+
+
+async def test_same_interview_question_is_never_repeated() -> None:
+    """모든 단계를 풀어도 같은 면접 질문밖에 없으면 KNOWLEDGE_NOT_FOUND."""
+    service, *_ = _service([_item(1)])
+    history = [_turn(1, M, "질문 1"), _turn(2, F, "꼬리")]
+    with pytest.raises(KnowledgeNotFoundError):
+        await service.next_question(OCC, EXP, 3, 5, history, ["질문 1", "질문 2"])
+
+
+async def test_follow_up_ignores_previous_questions() -> None:
+    service, repo, _, _ = _service()
+    result = await service.next_question(OCC, EXP, 2, 5, [_turn(1, M, "질문 3")], ["질문 3"])
+    assert (result.question_type, result.knowledge_id) == (F, 3)
+    assert repo.find_calls == ["질문 3"]
 
 
 def _ollama_returning(content: str) -> OllamaAdapter:

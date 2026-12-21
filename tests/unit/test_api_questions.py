@@ -21,7 +21,7 @@ TRACE = "abc123trace"
 
 
 class ExplodingService:
-    async def first_question(self, occupation, experience):
+    async def first_question(self, occupation, experience, previous_questions):
         raise RuntimeError("boom")
 
 
@@ -39,7 +39,7 @@ class SlowService:
             self.cancelled = True
             raise
 
-    async def first_question(self, occupation, experience):
+    async def first_question(self, occupation, experience, previous_questions):
         await self._sleep()
 
     async def next_question(self, **kwargs):
@@ -49,7 +49,7 @@ class SlowService:
 class InnerTimeoutService:
     """데드라인과 무관한 하위 계층 TimeoutError (데드라인 503으로 오인하면 안 된다)."""
 
-    async def first_question(self, occupation, experience):
+    async def first_question(self, occupation, experience, previous_questions):
         raise TimeoutError("lower layer")
 
 
@@ -75,7 +75,7 @@ async def _post(app, path: str, json: dict, headers: dict | None = None):
         return await client.post(path, json=json, headers=headers)
 
 
-FIRST_BODY = {"occupation": "ICT", "experience": "EXPERIENCED"}
+FIRST_BODY = {"occupation": "ICT", "experience": "EXPERIENCED", "previousQuestions": []}
 
 
 def _next_body(history: list[dict], next_step: int = 2) -> dict:
@@ -86,6 +86,7 @@ def _next_body(history: list[dict], next_step: int = 2) -> dict:
         "nextStep": next_step,
         "maxQuestions": 5,
         "qaHistory": history,
+        "previousQuestions": [],
     }
 
 
@@ -182,8 +183,8 @@ async def test_unhandled_error_returns_500_body_with_trace() -> None:
 @pytest.mark.parametrize(
     "body",
     [
-        {"occupation": "XX", "experience": "NEW"},
-        {"occupation": "ICT"},
+        {"occupation": "XX", "experience": "NEW", "previousQuestions": []},
+        {"occupation": "ICT", "previousQuestions": []},
     ],
 )
 async def test_invalid_request_returns_422(body: dict) -> None:
@@ -197,6 +198,26 @@ async def test_invalid_request_returns_422(body: dict) -> None:
     assert data["traceId"] == TRACE
     assert "occupation" in data["message"] or "experience" in data["message"]
     assert response.headers["X-Trace-Id"] == TRACE
+
+
+async def test_first_without_previous_questions_returns_422() -> None:
+    body = {"occupation": "ICT", "experience": "EXPERIENCED"}
+    response = await _post(_make_app(_default_service()), "/ai/v1/questions/first", body)
+    assert response.status_code == 422
+    assert "previousQuestions" in response.json()["message"]
+
+
+async def test_first_excludes_previous_questions() -> None:
+    body = {**FIRST_BODY, "previousQuestions": ["질문 1", "질문 2"]}
+    response = await _post(_make_app(_default_service()), "/ai/v1/questions/first", body)
+    assert response.json()["questionText"] == "질문 3"
+
+
+async def test_next_excludes_previous_questions() -> None:
+    body = _next_body([_history_item(1, "MAIN", "질문 1", "")])
+    body["previousQuestions"] = ["질문 2", "질문 3"]
+    response = await _post(_make_app(_default_service()), "/ai/v1/questions/next", body)
+    assert response.json()["questionText"] == "질문 4"
 
 
 def _history_item(step: int, qtype: str, question: str, answer: str = "답변") -> dict:
@@ -257,6 +278,7 @@ async def test_next_with_empty_answer_returns_main() -> None:
     [
         lambda b: b.pop("qaHistory"),
         lambda b: b.pop("sessionId"),
+        lambda b: b.pop("previousQuestions"),
         lambda b: b.update(experience="SENIOR"),
         lambda b: b["qaHistory"][0].update(questionType="SUB"),
         lambda b: b["qaHistory"][0].pop("answerText"),
@@ -357,6 +379,7 @@ SECRET_ANSWER = "제 주민번호는 900101-1234567이고 연락처는 010-9876-
         lambda b: b["qaHistory"][0].update(step="첫번째"),
         lambda b: b["qaHistory"][0].update(answerText=12345),  # 답변 필드 자체의 타입 오류
         lambda b: b.update(sessionId=SECRET_ANSWER),
+        lambda b: b.update(previousQuestions=SECRET_ANSWER),
     ],
 )
 async def test_422_body_and_log_do_not_contain_input(mutate, caplog) -> None:
