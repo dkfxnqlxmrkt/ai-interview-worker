@@ -140,7 +140,7 @@ class AnswerScoringService:
         gate = self._session_gate
         if gate is None:
             return await self._llm.evaluate_answer(request)
-        # 세마포어 밖에서 그 세션의 다음 질문 응답을 기다린 뒤, 고정 delay 없이 채점한다
+        # 실행 자리를 얻기 전에 그 세션의 다음 질문 응답을 기다린 뒤, 고정 delay 없이 채점한다
         await gate.wait_for_next_question(session_id, answered_step)
         return await gate.evaluate_answer_after_session_wait(request)
 

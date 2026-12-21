@@ -6,10 +6,10 @@ CPU Ollama는 요청을 하나씩 처리하고 처리 중인 요청을 선점할
 
 - interactive(`generate_follow_up`): 기다리지 않고 바로 inner를 호출한다. 진행 중 건수와
   마지막 종료 시각만 기록한다.
-- background(`evaluate_answer`, `generate_report`): 세마포어(동시 N건) 획득 → delay 대기 →
+- background(`evaluate_answer`, `generate_report`): 실행 자리(전체 Pod 합계 N건) 획득 → delay 대기 →
   interactive가 진행 중이 아니고 마지막 interactive 종료 후 quiet가 지날 때까지 대기 → inner 호출.
   대기는 inner 호출 전이므로 inner의 LLM 타임아웃에 포함되지 않는다.
-- 굶주림 방지: 세마포어 획득 후 `background_max_wait_seconds`가 지나면 interactive 상태와
+- 굶주림 방지: 자리 획득 후 `background_max_wait_seconds`가 지나면 interactive 상태와
   무관하게 진행한다.
 - 상태 변화는 `asyncio.Event` 교체로 알린다(바쁜 폴링 없음). 알림이 동기 함수라 예외·취소
   경로(finally)에서도 await 없이 카운트를 복구할 수 있다.
@@ -20,7 +20,7 @@ CPU Ollama는 요청을 하나씩 처리하고 처리 중인 요청을 선점할
   뒤에 온 꼬리질문이 타임아웃으로 MAIN 대체된다. 그래서 `generate_follow_up`이 시작되면
   실행 중인 background inner 호출(Task)을 `cancel()`한다. httpx 요청이 끊기면 Ollama는 생성을
   멈춘다. 꼬리질문끼리는 취소하지 않는다(취소 대상은 background 실행 목록뿐).
-- 선점은 실패가 아니라 양보다. 호출자에게 예외를 올리지 않고, 세마포어를 쥔 채 다시 차례
+- 선점은 실패가 아니라 양보다. 호출자에게 예외를 올리지 않고, 자리를 쥔 채 다시 차례
   (`_wait_for_turn`, interactive 종료 + quiet. 고정 delay는 첫 시도만)를 기다린 뒤 같은 요청을
   처음부터 다시 실행한다. 그래서 동시 N건 의미가 유지된다.
 - 선점 취소와 바깥 취소(Consumer 종료·처리 예산 초과)를 구분한다. inner를 별도 Task로 돌리고
@@ -47,6 +47,19 @@ CPU Ollama는 요청을 하나씩 처리하고 처리 중인 요청을 선점할
   `llmReservedCalls`, `llmRerunCostMs`),
   횟수 상한 때문에 건너뛰면 실행당 1회 WARNING을 남긴다.
 
+Pod 간 공유(AIS-64, `GateCoordinator`, app/llm/coordination.py):
+- 실행 자리, 다른 Pod의 꼬리질문 시작·종료, 세션 진행 확인은 `coordinator`가 맡는다. 기본은
+  프로세스 내 구현이고, 실제 LLM이면 factory가 PostgreSQL 구현(app/llm/pg_coordination.py)을 넣는다.
+- 다른 Pod의 꼬리질문도 이 프로세스의 꼬리질문처럼 background를 선점하고 차례 대기를 막는다.
+  종료 알림이 유실돼도 꼬리질문 타임아웃 + 2초가 지나면 끝난 것으로 본다.
+- 동시 N건은 보장이 아니라 대기 상한 안에서의 목표다. 자리는 "남은 처리 예산 - 뒤 작업 예약 -
+  이번 호출 비용"까지만 기다리고(`_slot_wait_seconds`), 넘으면 WARNING을 남기고 자리 없이 진행한다.
+  기다리다 예산을 넘겨 세션이 FAILED가 되는 것이 겹쳐 실행하는 것보다 손해가 크다. 상한이 0
+  이하여도 한 번은 시도한다. 데드라인 없는 호출은 상한 없이 기다린다.
+  자리 대기가 예약 시간을 쓰지 않으므로 선점 판단식에는 넣지 않는다.
+- 자리 없이 진행한 호출도 차례 대기·선점 규칙이 같다. 단, 기본값에서는 상한에 걸린 시점의 남은 예산
+  (채점 123s·리포트 183s + 예약)이 재실행 비용(136s·196s)보다 작아 예산 규칙으로 선점되지 않는다.
+
 세션 게이트(`SessionGate`, answer.submitted 채점 경로 전용):
 - 고정 delay만으로는 사용자가 답변 제출 뒤 delay보다 늦게 다음 질문을 요청할 때 채점이 먼저
   Ollama를 잡는다(실측: 꼬리질문 4건 모두 8s 타임아웃 → MAIN 대체). 그래서 답변 채점은
@@ -56,14 +69,16 @@ CPU Ollama는 요청을 하나씩 처리하고 처리 중인 요청을 선점할
 - `note_session_finished`: `interview.completed` 처리 시작 시 기록(다음 질문이 더 없음).
 - `wait_for_next_question(session_id, answered_step)`: 기록된 최대 `nextStep` > `answered_step`
   (답변한 문항 다음 질문의 응답이 끝남) / 세션 종료 기록 / 상한(`session_wait_seconds`) 중 먼저
-  오는 것까지 기다린다. 세마포어 밖에서 기다리므로 다른 세션 채점을 막지 않는다.
+  오는 것까지 기다린다. 자리를 얻기 전에 기다리므로 다른 세션 채점을 막지 않는다.
 - 판정은 시각이 아니라 문항 순번으로 한다. 이벤트 소비보다 먼저 끝난 다음 질문 응답도 잡히고,
   질문을 받자마자 답해도 "그 질문을 낸 응답"(nextStep == answered_step)으로는 풀리지 않는다.
   Core API 발행 지연·시계 오차와도 무관하다.
 - `evaluate_answer_after_session_wait`: 세션 대기를 마친 채점 호출. 고정 delay는 건너뛰고
   interactive 진행 중·quiet 대기와 굶주림 상한은 그대로 적용한다.
 - 대기 상한·경과 시간·세션 기록 정리는 모두 단조 시계(`clock`)로 잰다.
-- 세션 상태는 프로세스 메모리. 마지막 기록 뒤 `session_retention_seconds`(30분)가 지난 항목은
+- 메모리 기록은 빠른 경로다. 없으면 공유 저장소(DB의 세션 상태·문항 순번)를 바로 확인하고,
+  기다리는 동안 `SESSION_POLL_SECONDS`마다 다시 확인한다(다른 Pod가 받은 다음 질문·종료).
+- 마지막 기록 뒤 `session_retention_seconds`(30분)가 지난 항목은
   다음 기록 때 지운다.
 """
 
@@ -72,7 +87,6 @@ import logging
 import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
-from enum import StrEnum
 from typing import Any, Protocol, TypeVar
 
 from app.core.deadline import get_processing_deadline, get_reservation
@@ -85,10 +99,17 @@ from app.llm.base import (
     ReportRequest,
     ReportResult,
 )
+from app.llm.coordination import (
+    Clock,
+    GateCoordinator,
+    LocalCoordinator,
+    SessionWaitResult,
+    Sleep,
+)
 
 logger = logging.getLogger(__name__)
 
-# background가 interactive 때문에 밀릴 수 있는 최대 시간(세마포어 획득 시점부터, delay 포함).
+# background가 interactive 때문에 밀릴 수 있는 최대 시간(자리 획득 시점부터, delay 포함).
 # Kafka 메시지 처리 예산(기본 480s) 안에서 채점·리포트가 끝나도록 짧게 둔다.
 DEFAULT_BACKGROUND_MAX_WAIT_SECONDS = 60.0
 
@@ -104,17 +125,13 @@ DEFAULT_FOLLOW_UP_TIMEOUT_SECONDS = 11.0
 DEFAULT_EVALUATION_TIMEOUT_SECONDS = 60.0
 DEFAULT_REPORT_TIMEOUT_SECONDS = 120.0
 
+# 다른 프로세스의 꼬리질문을 진행 중으로 보는 최대 시간 = 꼬리질문 타임아웃 + 이 값.
+# 종료 알림이 유실되거나 그 Pod가 죽어도 background가 계속 막히지 않게 한다
+REMOTE_INTERACTIVE_MARGIN_SECONDS = 2.0
+# 세션 대기 중 공유 저장소(DB)를 다시 확인하는 간격
+SESSION_POLL_SECONDS = 1.0
+
 T = TypeVar("T")
-
-Clock = Callable[[], float]
-Sleep = Callable[[float], Awaitable[Any]]
-
-
-class SessionWaitResult(StrEnum):
-    SERVED = "SERVED"  # 답변한 문항 다음 질문(nextStep > answered_step)의 응답이 끝났다
-    FINISHED = "FINISHED"  # 면접 종료(interview.completed)가 기록됐다
-    TIMEOUT = "TIMEOUT"  # 상한까지 둘 다 없었다
-    DISABLED = "DISABLED"  # 상한이 0(fake provider 등) — 기다리지 않는다
 
 
 class SessionGate(Protocol):
@@ -163,7 +180,10 @@ def _consume_result(task: asyncio.Task[Any]) -> None:
 
 
 class PriorityLLMAdapter:
-    """`LLMAdapter`를 감싸 꼬리질문을 우선하는 어댑터. 프로세스에서 하나만 만들어 공유한다."""
+    """`LLMAdapter`를 감싸 꼬리질문을 우선하는 어댑터. 프로세스에서 하나만 만들어 공유한다.
+
+    `coordinator`가 없으면 `background_concurrency`로 프로세스 안에서만 조율한다.
+    """
 
     def __init__(
         self,
@@ -181,9 +201,14 @@ class PriorityLLMAdapter:
         report_timeout_seconds: float = DEFAULT_REPORT_TIMEOUT_SECONDS,
         clock: Clock = time.monotonic,
         sleep: Sleep = asyncio.sleep,
+        coordinator: GateCoordinator | None = None,
     ) -> None:
-        if background_concurrency < 1:
-            raise ValueError("background_concurrency는 1 이상이어야 한다")
+        self._coordinator = coordinator or LocalCoordinator(
+            background_concurrency, clock=clock, sleep=sleep
+        )
+        self._coordinator.attach(self._remote_started, self._remote_finished)
+        # 다른 프로세스에서 진행 중인 꼬리질문 토큰 → 만료 시각(단조 시계)
+        self._remote_interactive: dict[str, float] = {}
         if max_preemptions < 0:
             raise ValueError("max_preemptions는 0 이상이어야 한다")
         self._max_preemptions = max_preemptions
@@ -202,7 +227,6 @@ class PriorityLLMAdapter:
         self._clock = clock
         self._sleep = sleep
         self._sessions: dict[int, _SessionState] = {}
-        self._background_semaphore = asyncio.Semaphore(background_concurrency)
         self._interactive_in_flight = 0
         self._last_interactive_finished: float | None = None
         self._changed = asyncio.Event()
@@ -220,6 +244,9 @@ class PriorityLLMAdapter:
     def interactive_in_flight(self) -> int:
         return self._interactive_in_flight
 
+    async def start(self) -> None:
+        await self._coordinator.start()
+
     # --- interactive ---
 
     @property
@@ -229,6 +256,7 @@ class PriorityLLMAdapter:
 
     async def generate_follow_up(self, request: FollowUpRequest) -> FollowUpQuestion:
         self._interactive_in_flight += 1
+        token = self._coordinator.interactive_started()
         self._preempt_background()
         self._notify()
         try:
@@ -236,7 +264,28 @@ class PriorityLLMAdapter:
         finally:
             self._interactive_in_flight -= 1
             self._last_interactive_finished = self._clock()
+            self._coordinator.interactive_finished(token)
             self._notify()
+
+    def _remote_started(self, token: str) -> None:
+        """다른 프로세스에서 꼬리질문이 시작됐다. 이 프로세스의 background를 선점한다."""
+        self._remote_interactive[token] = (
+            self._clock() + self._follow_up_timeout_seconds + REMOTE_INTERACTIVE_MARGIN_SECONDS
+        )
+        self._preempt_background()
+        self._notify()
+
+    def _remote_finished(self, token: str) -> None:
+        self._remote_interactive.pop(token, None)
+        self._last_interactive_finished = self._clock()
+        self._notify()
+
+    def _remote_busy_until(self, now: float) -> float | None:
+        """다른 프로세스의 꼬리질문이 진행 중이면 늦어도 끝난 것으로 볼 시각. 만료된 것은 지운다."""
+        self._remote_interactive = {
+            token: expires for token, expires in self._remote_interactive.items() if expires > now
+        }
+        return max(self._remote_interactive.values(), default=None)
 
     # --- background ---
 
@@ -259,7 +308,10 @@ class PriorityLLMAdapter:
         )
 
     async def aclose(self) -> None:
-        await self._inner.aclose()
+        try:
+            await self._inner.aclose()
+        finally:
+            await self._coordinator.aclose()
 
     # --- session gate ---
 
@@ -285,7 +337,9 @@ class PriorityLLMAdapter:
     ) -> SessionWaitResult:
         """`answered_step` 다음 질문의 응답 종료·면접 종료·상한 중 먼저 오는 것까지 기다린다.
 
-        세마포어 밖에서 기다린다. 결과와 대기 시간을 INFO 로그로 남긴다(sessionId만, 원문 없음).
+        이 프로세스의 기록을 먼저 보고, 없으면 공유 저장소(DB)를 확인한다. 다른 Pod가 받은
+        다음 질문·종료도 잡히고, 이미 풀린 세션이면 재시도에서 다시 기다리지 않는다.
+        자리를 얻기 전에 기다린다. 결과와 대기 시간을 INFO 로그로 남긴다(sessionId만, 원문 없음).
         """
         entered = self._clock()
         if self._session_wait_seconds <= 0:
@@ -293,7 +347,9 @@ class PriorityLLMAdapter:
         else:
             deadline = entered + self._session_wait_seconds
             while True:
-                found = self._session_released(session_id, answered_step)
+                found = self._session_released(
+                    session_id, answered_step
+                ) or await self._coordinator.session_released(session_id, answered_step)
                 if found is not None:
                     result = found
                     break
@@ -301,7 +357,7 @@ class PriorityLLMAdapter:
                 if now >= deadline:
                     result = SessionWaitResult.TIMEOUT
                     break
-                await self._wait_changed(deadline - now)
+                await self._wait_changed(min(deadline - now, SESSION_POLL_SECONDS))
         logger.info(
             "LLM 세션 대기 종료",
             extra={
@@ -344,11 +400,25 @@ class PriorityLLMAdapter:
     async def _run_background(
         self, operation: str, call: Callable[[], Awaitable[T]], *, apply_delay: bool = True
     ) -> T:
-        # 첫 시도는 세마포어 대기부터, 재실행은 선점된 실행이 끝난 시점부터 잰다
+        # 첫 시도는 자리 대기부터, 재실행은 선점된 실행이 끝난 시점부터 잰다
         # (llmQueueWaitMs에 버린 실행 시간이 섞이지 않게)
         attempt_entered = self._clock()
         preemptions = 0
-        async with self._background_semaphore:
+        release = await self._coordinator.acquire_slot(self._slot_wait_seconds(operation))
+        if release is None:
+            deadline = get_processing_deadline()
+            now = self._clock()
+            logger.warning(
+                "LLM 백그라운드 자리 대기 상한 도달, 자리 없이 진행",
+                extra={
+                    "llmOperation": operation,
+                    "llmSlotWaitMs": round((now - attempt_entered) * 1000),
+                    "llmRemainingBudgetMs": (
+                        None if deadline is None else round((deadline - now) * 1000)
+                    ),
+                },
+            )
+        try:
             while True:
                 # 고정 delay는 첫 시도만. 선점 뒤에는 꼬리질문 종료 + quiet만 기다린다
                 starved = await self._wait_for_turn(apply_delay=apply_delay and preemptions == 0)
@@ -377,6 +447,26 @@ class PriorityLLMAdapter:
                         "llmDiscardedMs": round((attempt_entered - run.started_at) * 1000),
                     },
                 )
+        finally:
+            if release is not None:
+                release()
+
+    def _slot_wait_seconds(self, operation: str) -> float | None:
+        """실행 자리를 기다릴 수 있는 최대 시간(초). 데드라인이 없으면 None(무제한).
+
+        = 남은 처리 예산 - 뒤 작업 예약 시간 - 이번 호출 비용(시작 전 대기 상한 + 호출 타임아웃)
+        자리를 기다리다 예산을 넘겨 세션이 FAILED가 되는 것보다 겹쳐 실행하는 손해가 작다.
+        """
+        deadline = get_processing_deadline()
+        if deadline is None:
+            return None
+        cost = self._per_call_wait_cap_seconds + self._operation_timeouts[operation]
+        return deadline - self._clock() - self._reserved_seconds() - cost
+
+    def _reserved_seconds(self) -> float:
+        """뒤 호출들의 타임아웃 합 + 호출마다 시작 전 대기 상한(delay + 차례 대기 상한)."""
+        reservation = get_reservation()
+        return reservation.seconds + reservation.calls * self._per_call_wait_cap_seconds
 
     async def _run_once(
         self, operation: str, call: Callable[[], Awaitable[T]], *, preemptible: bool
@@ -393,8 +483,7 @@ class PriorityLLMAdapter:
         # 데드라인은 Task 생성 시 복사되는 컨텍스트와 같은 값을 여기서 읽는다
         deadline = get_processing_deadline()
         reservation = get_reservation()
-        # 뒤 호출들의 타임아웃 합 + 호출마다 시작 전 대기 상한(delay + 차례 대기 상한)
-        reserved = reservation.seconds + reservation.calls * self._per_call_wait_cap_seconds
+        reserved = self._reserved_seconds()
         task = asyncio.create_task(invoke())  # contextvars(traceId·데드라인)는 복사된다
         task.add_done_callback(_consume_result)
         run = _BackgroundRun(
@@ -498,8 +587,11 @@ class PriorityLLMAdapter:
             now = self._clock()
             if now >= deadline:
                 return self._blocked(now)
+            remote_until = self._remote_busy_until(now)
             if self._interactive_in_flight > 0:
                 wake_at = deadline
+            elif remote_until is not None:
+                wake_at = min(remote_until, deadline)
             elif self._last_interactive_finished is None:
                 return False
             else:
@@ -511,7 +603,7 @@ class PriorityLLMAdapter:
 
     def _blocked(self, now: float) -> bool:
         """상한 시점에 아직 interactive 때문에 막혀 있었는지."""
-        if self._interactive_in_flight > 0:
+        if self._interactive_in_flight > 0 or self._remote_busy_until(now) is not None:
             return True
         if self._last_interactive_finished is None:
             return False

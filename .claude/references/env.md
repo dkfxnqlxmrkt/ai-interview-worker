@@ -25,6 +25,7 @@
 | `LLM_EVALUATION_TIMEOUT_SECONDS` | `60` | 답변 채점(비동기) LLM 타임아웃 |
 | `LLM_KEEP_ALIVE` | `30m` | Ollama 모델 메모리 유지 시간 (유휴 후 재로딩 방지) |
 | `RAG_CANDIDATE_LIMIT` | `10` | 본질문 유사도 후보 수 |
+| `DB_POOL_MIN_SIZE` `DB_POOL_MAX_SIZE` | `1` `5` | 일반 풀 크기. 이와 별개로 `LLM_PROVIDER=ollama`면 LLM 게이트 조율용 연결을 Pod당 2개 더 쓴다(`application_name=ai-worker-llm-gate`). 최대 연결 수는 Pod당 7개, 3 Pod면 21개다 |
 | `DB_POOL_TIMEOUT_SECONDS` | `3` | 풀에서 커넥션을 기다리는 최대 시간 |
 | `DB_STATEMENT_TIMEOUT_MS` | `2000` | 쿼리 1건 최대 실행 시간 (`statement_timeout`) |
 | `REQUEST_DEADLINE_SECONDS` | `13` | 질문 API 요청 전체 데드라인 (15초 미만) |
@@ -36,7 +37,7 @@
 | `KAFKA_MAX_POLL_INTERVAL_MS` | `900000` | 리포트 생성이 몇 분 걸릴 수 있어 기본(5분)보다 길게 |
 | `REPORT_PENDING_WAIT_SECONDS` `REPORT_PENDING_POLL_SECONDS` | `60` `2` | 레이스 가드 대기 최대 시간·확인 간격 |
 | `KAFKA_MESSAGE_BUDGET_SECONDS` | `480` | 메시지당 처리 예산. 넘으면 재시도 없이 DLQ (분석 타임아웃 10분 안) |
-| `LLM_BACKGROUND_CONCURRENCY` | `1` | 채점·리포트 LLM 동시 호출 수 (프로세스당) |
+| `LLM_BACKGROUND_CONCURRENCY` | `1` | 채점·리포트 LLM 동시 호출 수 (**전체 Pod 합계**, PostgreSQL advisory lock). 보장이 아니라 목표다: 메시지 처리 예산에서 계산한 대기 상한(기본값에서 채점 357초, 리포트 297초)을 넘으면 `LLM 백그라운드 자리 대기 상한 도달, 자리 없이 진행` WARNING을 남기고 겹쳐 실행한다. 조율용 DB 연결이 끊긴 동안과 `LLM_PROVIDER=fake`는 프로세스당. 모든 Pod가 같은 값을 써야 한다 |
 | `LLM_BACKGROUND_DELAY_SECONDS` `LLM_BACKGROUND_QUIET_SECONDS` | `3` `5` | 꼬리질문 우선: 리포트·리포트 워커 직접 채점의 시작 지연(다른 세션 꼬리질문 보호용 최소 지연), 마지막 꼬리질문 뒤 대기(모든 백그라운드 호출) |
 | `LLM_BACKGROUND_SESSION_WAIT_SECONDS` | `30` | 꼬리질문 우선: answer.submitted 채점이 그 세션의 다음 질문 응답(`/questions/next`) 또는 면접 종료를 기다리는 상한. 이 경로는 delay 미적용. `LLM_PROVIDER=fake`면 0 |
 | `LLM_BACKGROUND_MAX_PREEMPTIONS` | `3` | 꼬리질문 선점: 꼬리질문이 시작되면 실행 중인 채점·리포트 LLM 호출을 취소하고 꼬리질문 뒤 처음부터 다시 실행한다. 선점은 메시지 처리 데드라인까지 남은 예산에서 남은 작업 예약 시간(직접 채점 남은 문항 × `LLM_EVALUATION_TIMEOUT_SECONDS` + `LLM_REPORT_TIMEOUT_SECONDS` + 뒤 호출 수 × 호출당 대기 상한 `LLM_BACKGROUND_DELAY_SECONDS` + 60s)을 뺀 값이 재실행 비용 상한(`LLM_TIMEOUT_SECONDS` + quiet + 대기 상한 60s + 작업 타임아웃) 이상일 때만 한다. 이 값은 호출 1건당 선점 횟수 보조 상한(넘으면 끝까지 실행). `0`이면 선점 안 함. `LLM_PROVIDER=fake`면 0 |
