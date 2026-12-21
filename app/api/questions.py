@@ -98,7 +98,9 @@ async def first_question(
 ) -> QuestionResponse:
     started = time.perf_counter()
     result = await _within_deadline(
-        service.first_question(body.occupation, body.experience), deadline_seconds, started
+        service.first_question(body.occupation, body.experience, body.previous_questions),
+        deadline_seconds,
+        started,
     )
     _log_result("first question selected", result, started)
     return _to_response(result)
@@ -120,6 +122,7 @@ async def next_question(
                 next_step=body.next_step,
                 max_questions=body.max_questions,
                 qa_history=[item.to_turn() for item in body.qa_history],
+                previous_questions=body.previous_questions,
             ),
             deadline_seconds,
             started,

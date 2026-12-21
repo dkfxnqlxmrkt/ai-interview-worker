@@ -444,6 +444,7 @@ NEXT_BODY = {
             "knowledgeId": 1,
         }
     ],
+    "previousQuestions": [],
 }
 
 

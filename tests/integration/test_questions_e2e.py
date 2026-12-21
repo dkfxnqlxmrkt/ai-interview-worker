@@ -98,11 +98,20 @@ async def e2e(postgres, embedder) -> AsyncIterator[E2E]:
             delete_knowledge(postgres.conninfo, [COMBO_E2E])
 
 
-def _first_body(occupation=OCC, experience=EXP) -> dict:
-    return {"occupation": occupation.value, "experience": experience.value}
+def _first_body(occupation=OCC, experience=EXP, previous: list[str] | None = None) -> dict:
+    return {
+        "occupation": occupation.value,
+        "experience": experience.value,
+        "previousQuestions": previous or [],
+    }
 
 
-def _next_body(history: list[dict], next_step: int, max_questions: int = 5) -> dict:
+def _next_body(
+    history: list[dict],
+    next_step: int,
+    max_questions: int = 5,
+    previous: list[str] | None = None,
+) -> dict:
     return {
         "sessionId": 900001,
         "occupation": OCC.value,
@@ -110,6 +119,7 @@ def _next_body(history: list[dict], next_step: int, max_questions: int = 5) -> d
         "nextStep": next_step,
         "maxQuestions": max_questions,
         "qaHistory": history,
+        "previousQuestions": previous or [],
     }
 
 
@@ -248,6 +258,53 @@ async def test_next_llm_failure_falls_back_to_main_200(e2e: E2E, error: Exceptio
     assert data["questionType"] == "MAIN"
     assert data["questionText"] != QUESTIONS[4]
     assert data["knowledgeId"] == e2e.knowledge[data["questionText"]]
+
+
+async def _run_interview(e2e: E2E, previous: list[str], answer: str) -> list[str]:
+    """5문항 면접을 끝까지 진행하고 본질문을 나온 순서대로 돌려준다."""
+    history: list[dict] = []
+    for step in range(1, 6):
+        if step == 1:
+            path, body = "first", _first_body(previous=previous)
+        else:
+            path, body = "next", _next_body(history, next_step=step, previous=previous)
+        response = await e2e.client.post(f"/ai/v1/questions/{path}", json=body)
+        assert response.status_code == 200
+        data = response.json()
+        history.append(_turn(step, data["questionType"], data["questionText"], answer))
+    return [turn["questionText"] for turn in history if turn["questionType"] == "MAIN"]
+
+
+async def test_next_interview_uses_only_unseen_questions(e2e: E2E) -> None:
+    """AIS-83 DoD: 질문 6개, 면접당 본질문 3개. 두 번째 면접은 첫 면접과 겹치지 않는다."""
+    answer = "실험 설계를 바꿔 다시 검증했습니다."
+    first = await _run_interview(e2e, [], answer)
+    second = await _run_interview(e2e, first[::-1], answer)
+    assert sorted(first + second) == sorted(QUESTIONS)
+
+
+async def test_llm_fallback_uses_only_unseen_question(e2e: E2E) -> None:
+    e2e.llm.fail_next(LLMTimeoutError("t"))
+    body = _next_body(
+        [_turn(1, "MAIN", QUESTIONS[0], "변수를 통제했습니다.")],
+        next_step=2,
+        previous=QUESTIONS[1:5],
+    )
+    response = await e2e.client.post("/ai/v1/questions/next", json=body)
+    assert response.status_code == 200
+    assert response.json()["questionType"] == "MAIN"
+    assert response.json()["questionText"] == QUESTIONS[5]
+
+
+@pytest.mark.parametrize("answer", ["보고서와 데모로 설명했습니다.", ""])
+async def test_interview_completes_after_all_questions_were_used(e2e: E2E, answer: str) -> None:
+    """AIS-83 DoD: 모든 질문이 나온 뒤에도 끝까지 출제되고, 같은 면접 안에서는 겹치지 않는다."""
+    for _ in range(3):  # 무작위 선택이라 여러 번 확인한다
+        mains = await _run_interview(e2e, QUESTIONS, answer)
+        assert len(mains) == (3 if answer else 5)
+        assert len(set(mains)) == len(mains)
+        # 첫 질문은 최근 절반(앞 3개)을 뺀 오래된 질문에서 나온다
+        assert mains[0] in QUESTIONS[3:]
 
 
 async def test_trace_id_header_is_echoed(e2e: E2E) -> None:

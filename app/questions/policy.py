@@ -26,6 +26,17 @@ def sort_history(history: Sequence[QaTurn]) -> list[QaTurn]:
     return sorted(history, key=lambda turn: turn.step)
 
 
+def exclusion_stages(asked: Sequence[str], previous: Sequence[str]) -> list[list[str]]:
+    """본질문을 고를 때 차례로 시도할 제외 목록 (contracts.md 1장 "새 질문이 없을 때").
+
+    지난 면접 질문(previous, 최근 순)을 전부 → 최근 절반(홀수면 올림) → 없음으로 풀어 간다.
+    같은 면접에서 낸 질문(asked)은 모든 단계에서 제외한다. 앞 단계와 같은 목록은 넣지 않는다.
+    """
+    keeps = (len(previous), math.ceil(len(previous) / 2), 0)
+    stages = [tuple(dict.fromkeys([*asked, *previous[:keep]])) for keep in keeps]
+    return [list(stage) for stage in dict.fromkeys(stages)]
+
+
 def required_main_count(max_questions: int) -> int:
     """본질문 최소 개수. 기본 5문항이면 3개 (contracts.md 1장)."""
     return math.ceil(max_questions / 2)

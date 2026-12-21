@@ -42,6 +42,7 @@ from tests.contracts import (
 )
 from tests.fakes import make_item
 from tests.unit.test_api_questions import (
+    FIRST_BODY,
     ExplodingService,
     SlowService,
     _default_service,
@@ -145,13 +146,12 @@ def _next(history: list[dict], next_step: int = 2) -> dict:
         "nextStep": next_step,
         "maxQuestions": 5,
         "qaHistory": history,
+        "previousQuestions": [],
     }
 
 
 async def test_first_main_response_matches_contract() -> None:
-    response = await _post(
-        _make_app(_default_service()), FIRST, {"occupation": "ICT", "experience": "EXPERIENCED"}
-    )
+    response = await _post(_make_app(_default_service()), FIRST, FIRST_BODY)
     assert response.status_code == 200
     assert response.json()["questionType"] == "MAIN"
     assert_contract(FIRST_RESPONSE, response.json())
@@ -191,7 +191,7 @@ async def test_next_response_matches_contract(history, question_type, has_knowle
         (
             lambda: _make_app(_default_service(items=[])),
             FIRST,
-            {"occupation": "ICT", "experience": "EXPERIENCED"},
+            FIRST_BODY,
             503,
             "KNOWLEDGE_NOT_FOUND",
         ),
@@ -205,7 +205,7 @@ async def test_next_response_matches_contract(history, question_type, has_knowle
         (
             lambda: _make_app(ExplodingService()),
             FIRST,
-            {"occupation": "ICT", "experience": "EXPERIENCED"},
+            FIRST_BODY,
             500,
             "INTERNAL_ERROR",
         ),
