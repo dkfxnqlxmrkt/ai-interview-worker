@@ -66,6 +66,8 @@ curl -s localhost:8000/health/llm   # {"llmProvider":"fake","reachable":true}
 
 이 계산은 기본 설정과 `http://127.0.0.1:1`처럼 연결이 즉시 거부되는 주소를 전제로 한다. 각 LLM 호출은 수 ms 안에 `LLMUnavailableError`로 실패한다.
 
+예상 시간은 worker 1개 기준이다. 여러 Pod여도 세션 대기는 DB 상태로 풀리므로(AIS-64) 시도마다 30초씩 기다리지 않는다. 늘어나는 시간은 다른 Pod가 받은 종료·다음 질문을 확인하는 간격(최대 1초)과 실행 자리를 얻는 시간(호출마다 1~2초 안팎, 다른 세션이 함께 돌면 그 호출이 끝날 때까지)이다. HPA 증설로 처리 중 리밸런스가 일어나면 메시지를 처음부터 다시 처리하므로 그만큼 더 걸린다. 다중 Pod의 전체 시간은 아직 실측하지 않았다.
+
 | 설정 | 기본값 |
 | --- | --- |
 | 메시지 재시도 `KAFKA_RETRY_*` | 1s → 2s → 4s, 최대 3회(첫 시도 포함 4번) |
@@ -81,7 +83,7 @@ curl -s localhost:8000/health/llm   # {"llmProvider":"fake","reachable":true}
 
 ### 답변 채점(`answer.submitted`): 문항 FAILED
 
-1. 세션 대기: 그 세션의 다음 질문 응답이 끝나거나 면접이 종료될 때까지 기다린다(상한 30s). 마지막 답변은 `interview.completed`를 받는 순간 풀린다.
+1. 세션 대기: 그 세션의 다음 질문 응답이 끝나거나 면접이 종료될 때까지 기다린다(상한 30s). 마지막 답변은 `interview.completed`를 받거나 DB 세션 상태가 바뀐 것을 확인하면 풀린다.
 2. quiet: 마지막 `/next` 응답 뒤 5s가 지나야 호출한다.
 3. 호출이 즉시 실패하면 1s, 2s, 4s 간격으로 재시도한다. 재시도마다 1~2단계를 다시 확인하지만, 이미 풀려 있으면 바로 진행한다.
 4. 재시도를 모두 쓰면 `answer.submitted.dlq`로 보내고 DLQ 훅이 문항을 `FAILED`로 바꾼다.

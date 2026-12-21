@@ -44,6 +44,7 @@ DLQ 훅(`on_dead_letter`, 결정은 policy.dead_letter_action):
 """
 
 import asyncio
+import contextlib
 import logging
 import time
 from uuid import UUID
@@ -91,6 +92,8 @@ from app.scoring.results import Outcome, ReportProcessingResult
 logger = logging.getLogger(__name__)
 
 DEFAULT_REPORT_CONSUMER_GROUP = "ai-report-generator"
+# 취소된 직접 채점의 정리 상한. 리밸런스 취소 대기(10s, consumers/runner.py)보다 짧아야 한다
+CANCEL_CLEANUP_SECONDS = 2.0
 
 
 def completed_publication(
@@ -248,7 +251,11 @@ class ReportService:
                 remaining = len(targets) - index - 1
                 reserved = remaining * self._evaluation_timeout + self._report_timeout
                 with bind_reservation(reserved, calls=remaining + 1):  # 남은 채점 + 리포트
-                    await self._score_directly(item, log_extra)
+                    try:
+                        await self._score_directly(item, log_extra)
+                    except asyncio.CancelledError:
+                        await self._return_cancelled_item(item)
+                        raise
             items = await self._repo.list_session_qa_logs(session.idx)
 
         # 5. 리포트 입력 — 채점 안 된 문항이 남으면 만들지 않고 재시도한다
@@ -287,6 +294,18 @@ class ReportService:
             weaknesses=list(result.weaknesses),
         )
 
+    async def _return_cancelled_item(self, item: QaLogRow) -> None:
+        """직접 채점이 리밸런스·종료로 취소됐다. 다른 Pod가 이 이벤트를 다시 받는다(AIS-64).
+
+        ANALYZING으로 남기면 거기서 레이스 가드가 최대 60s를 기다리므로 FAILED로 돌려놓는다.
+        인수할 때 이미 ANALYZING이던 문항은 answer Consumer가 채점 중일 수 있어 두고 간다.
+        """
+        if item.analysis_status == AnalysisStatus.ANALYZING:
+            return
+        with contextlib.suppress(Exception):
+            async with asyncio.timeout(CANCEL_CLEANUP_SECONDS):
+                await self._repo.mark_analysis_failed(item.idx, item.session_idx)
+
     async def _score_directly(self, item: QaLogRow, log_extra: dict) -> None:
         """리포트 워커의 문항 직접 채점. answer.submitted 이벤트 id를 모르므로
         processed_events는 쓰지 않는다. 이중 채점은 claim(ANALYZING 전환)·조건부 저장으로 막는다.
@@ -311,7 +330,7 @@ class ReportService:
             # 다시 기다려(최대 60s) 처리 예산을 소모한다. FAILED면 재시도에서 바로 직접 채점한다.
             # mark_analysis_failed는 PENDING·ANALYZING만 바꾸므로
             # 실제로 저장된 행은 건드리지 않는다.
-            # 취소(CancelledError)는 Exception이 아니라 여기서 잡지 않는다.
+            # 취소(CancelledError)는 Exception이 아니라 호출부(_build_report)가 처리한다.
             try:
                 await self._repo.mark_analysis_failed(item.idx, item.session_idx)
             except Exception:

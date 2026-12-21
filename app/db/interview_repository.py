@@ -165,6 +165,14 @@ FROM interview_sessions
 WHERE idx = %(session_idx)s
 """
 
+# 다음 질문 행은 Core API가 `/questions/next` 응답을 받은 뒤 저장한다
+GET_SESSION_PROGRESS_SQL = """
+SELECT s.status,
+       (SELECT max(q.step) FROM interview_qa_logs q WHERE q.session_idx = s.idx) AS last_step
+FROM interview_sessions s
+WHERE s.idx = %(session_idx)s
+"""
+
 # knowledge_idx는 FK가 없는 논리 참조라 지식 행이 없을 수 있다 → LEFT JOIN
 GET_QA_LOG_FOR_SCORING_SQL = """
 SELECT q.idx, q.session_idx, q.step, q.question_type, q.question_text, q.answer_text,
@@ -338,6 +346,11 @@ class PgInterviewRepository:
     async def get_session(self, session_idx: int) -> SessionRow | None:
         row = await self._fetch_one(GET_SESSION_SQL, {"session_idx": session_idx})
         return _session(row) if row else None
+
+    async def get_session_progress(self, session_idx: int) -> tuple[str, int | None] | None:
+        """(세션 상태, 마지막 문항 step). LLM 게이트의 세션 대기 판정용."""
+        row = await self._fetch_one(GET_SESSION_PROGRESS_SQL, {"session_idx": session_idx})
+        return (row["status"], row["last_step"]) if row else None
 
     async def complete_session(self, conn: AsyncConnection, session_idx: int) -> bool:
         """ANALYZING·FAILED → COMPLETED (completed_at = NOW()). 이미 COMPLETED면 False."""

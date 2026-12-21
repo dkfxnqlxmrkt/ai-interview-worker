@@ -4,6 +4,7 @@
 시드는 테스트마다 새로 만든다 (users → interview_sessions → interview_qa_logs).
 """
 
+import asyncio
 import uuid
 from collections.abc import Sequence
 from decimal import Decimal
@@ -809,3 +810,72 @@ async def test_report_dead_letter_after_commit_publishes_completed(repo, postgre
     assert pub == result.publication
     assert pub.status == ReportStatus.COMPLETED
     assert session_state(postgres.conninfo, session_idx)[0] == "COMPLETED"
+
+
+# --- 직접 채점 취소(리밸런스·종료, AIS-64) -------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("before", "after_cancel", "waited"),
+    [
+        ("PENDING", "FAILED", 60.0),  # 60초는 취소 전 첫 시도의 대기. 재전달은 기다리지 않는다
+        ("FAILED", "FAILED", 0.0),
+        # 인수한 ANALYZING은 다른 Pod가 채점 중일 수 있어 건드리지 않는다(재전달이 60초를 기다린다)
+        ("ANALYZING", "ANALYZING", 120.0),
+    ],
+)
+async def test_cancelled_direct_scoring_does_not_delay_redelivery(
+    pool, postgres, before, after_cancel, waited
+):
+    user_idx, session_idx, [qa_idx] = seed_session(postgres.conninfo, [before])
+    repo = PgInterviewRepository(pool)
+    llm = StubLLM()
+    scoring = asyncio.Event()
+
+    async def hang():
+        scoring.set()
+        await asyncio.Event().wait()
+
+    llm.on_evaluate = hang
+    clock = FakeClock()
+    service = ReportService(repo, llm, clock=clock, sleep=clock.sleep)
+    payload = InterviewCompletedPayload(
+        session_id=session_idx,
+        user_id=user_idx,
+        occupation=Occupation.ICT,
+        experience=Experience.NEW,
+        total_questions=1,
+    )
+    event_id = uuid.uuid4()
+
+    task = asyncio.create_task(service.process(event_id, payload))
+    await asyncio.wait_for(scoring.wait(), 5)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert qa_state(postgres.conninfo, qa_idx)[0] == after_cancel
+
+    result = await service.process(event_id, payload)  # 새 소유자에게 재전달
+    assert result.outcome == Outcome.PROCESSED
+    assert clock.now == waited
+
+
+async def test_cancel_right_after_claim_also_returns_item(pool, postgres, monkeypatch):
+    user_idx, session_idx, [qa_idx] = seed_session(postgres.conninfo, ["PENDING"])
+    repo = PgInterviewRepository(pool)
+    claimed = asyncio.Event()
+
+    async def hang(qa_log_idx):
+        claimed.set()
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(repo, "get_qa_log_for_scoring", hang)
+    service = report_service(repo, StubLLM(), wait=0)
+    payload = completed_payload(session_idx, user_idx, 1)
+    task = asyncio.create_task(service.process(uuid.uuid4(), payload))
+    await asyncio.wait_for(claimed.wait(), 5)
+    assert qa_state(postgres.conninfo, qa_idx)[0] == "ANALYZING"
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert qa_state(postgres.conninfo, qa_idx)[0] == "FAILED"

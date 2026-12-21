@@ -415,7 +415,7 @@ async def test_wrap_with_priority_uses_settings():
     assert wrapped.inner is inner
     assert wrapped._background_delay_seconds == 1.5
     assert wrapped._background_quiet_seconds == 4.0
-    assert wrapped._background_semaphore._value == 2
+    assert wrapped._coordinator.concurrency == 2
     assert callable(wrapped.warm_up)
     await wrapped.aclose()
 

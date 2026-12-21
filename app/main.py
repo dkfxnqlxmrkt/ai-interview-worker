@@ -3,6 +3,7 @@
 - 로깅은 create_app 시점에 설정한다(uvicorn이 자체 log_config를 먼저 적용하므로).
 - lifespan: DB 풀 → 임베딩 모델(로드·워밍업) → 저장소 → LLM Adapter(생성·우선순위 게이트·워밍업)
   → QuestionService. 게이트로 감싼 같은 LLM 인스턴스를 QuestionService와 Kafka 런타임이 공유한다.
+  실제 LLM이면 게이트가 PostgreSQL 전용 연결 2개로 다른 Pod와 조율한다(app/llm/pg_coordination.py).
   같은 인스턴스를 세션 게이트(`app.state.session_gate`, Kafka 런타임 `session_gate`)로도 쓴다.
   LLM 워밍업 실패는 기동을 막지 않는다(WARNING 로그). `LLM_PROVIDER=fake`면 워밍업하지 않는다.
   모델은 여기서 한 번만 로드한다. 종료 시 LLM Adapter·풀을 닫는다.
@@ -73,8 +74,10 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         repository = PgKnowledgeRepository(pool)
 
         # 꼬리질문 우선 게이트. 같은 인스턴스를 질문 서비스와 Kafka 런타임에 함께 넘긴다
-        llm = wrap_with_priority(create_llm_adapter(settings), settings)
+        # PostgreSQL로 다른 Pod의 게이트와 조율한다(연결은 백그라운드, 실패해도 기동한다)
+        llm = wrap_with_priority(create_llm_adapter(settings), settings, pool)
         stack.push_async_callback(llm.aclose)
+        await llm.start()
         logger.info("lifespan llm adapter created", extra={"llmProvider": settings.llm_provider})
         await warm_up_llm_adapter(llm)
 
