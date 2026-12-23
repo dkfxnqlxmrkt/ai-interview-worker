@@ -2,7 +2,8 @@
 
 흐름 (contracts.md 2장 Consumer별 처리):
 1. processed_events에 있으면 DUPLICATE
-2. 문항 조회. 없거나 세션이 이벤트와 다르면 InvalidEventError(재시도 없이 DLQ)
+2. 문항 조회. 세션까지 없으면(회원 탈퇴 CASCADE) 경고 로그 후 SKIPPED.
+   세션은 있는데 문항이 없거나 세션이 이벤트와 다르면 InvalidEventError(재시도 없이 DLQ)
 3. COMPLETED·SKIPPED 문항은 채점하지 않는다(멱등성만 기록)
 4. claim(PENDING·ANALYZING·FAILED → ANALYZING). 실패하면 SKIPPED
 5. LLM 채점 — 트랜잭션 밖. LLMError는 그대로 던진다(Consumer가 재시도·DLQ 판단)
@@ -95,6 +96,10 @@ class AnswerScoringService:
 
         row = await self._repo.get_qa_log_for_scoring(qa_log_id)
         if row is None:
+            if await self._repo.get_session(payload.session_id) is None:
+                # DLQ로 보내면 탈퇴한 회원의 답변 원문이 DLQ 토픽에 남는다
+                logger.warning("answer.submitted session deleted, skipped", extra=log_extra)
+                return await self._skip(event_id, qa_log_id, "SESSION_DELETED", log_extra)
             raise InvalidEventError(f"qaLogId {qa_log_id} 문항이 없다")
         if row.session_idx != payload.session_id:
             raise InvalidEventError(f"qaLogId {qa_log_id}의 세션이 이벤트의 sessionId와 다르다")

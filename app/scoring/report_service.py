@@ -4,7 +4,9 @@
 흐름 (contracts.md 2장 정합성 정책 3, Consumer별 처리):
 1. processed_events에 있으면: 세션 COMPLETED + 리포트 있음 → REPUBLISH(발행만 다시),
    아니면 DUPLICATE
-2. 세션 없음·IN_PROGRESS → InvalidEventError(재시도 없이 DLQ)
+2. 세션 없음(회원 탈퇴 CASCADE) → 경고 로그 후 SKIPPED, 발행하지 않는다.
+   생성 도중에 지워지면 저장이 실패(FK 위반 등)하고 재시도에서 여기로 온다.
+   IN_PROGRESS → InvalidEventError(재시도 없이 DLQ)
 3. 리포트가 이미 있으면(재발행 이벤트) 생성을 건너뛴다.
    - 세션도 이미 COMPLETED(다른 이벤트가 리포트를 만들고 알렸다): processed 기록 후 SKIPPED,
      발행하지 않는다(중복 알림 억제). 기록이 0행이면(같은 이벤트를 다른 인스턴스가 먼저 커밋)
@@ -51,7 +53,6 @@ from uuid import UUID
 
 from app.consumers.events import (
     InterviewCompletedPayload,
-    InvalidEventError,
     ReportGeneratedPayload,
     ReportStatus,
 )
@@ -166,7 +167,10 @@ class ReportService:
         # 2. 세션
         session = await self._repo.get_session(session_id)
         if session is None:
-            raise InvalidEventError(f"sessionId {session_id} 세션이 없다")
+            async with self._repo.transaction() as conn:
+                await self._repo.mark_processed(conn, event_id, self._group)
+            logger.warning("interview.completed session deleted, skipped", extra=log_extra)
+            return ReportProcessingResult(Outcome.SKIPPED, session_id)
         validate_report_session(session.status)
 
         # 3. 재발행 이벤트: 리포트가 있으면 생성 생략

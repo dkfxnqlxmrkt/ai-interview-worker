@@ -10,7 +10,7 @@
 import asyncio
 import json
 import uuid
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass
 from decimal import Decimal
 
@@ -54,6 +54,7 @@ class ScriptedLLM:
     def __init__(self) -> None:
         self.evaluate_calls: list[str] = []  # question_text
         self.report_calls: list[str] = []  # 첫 문항 question_text
+        self.on_report: dict[str, Callable[[], None]] = {}  # question_text별 생성 중 훅
 
     async def generate_follow_up(self, request):  # pragma: no cover - 이 테스트에서 안 씀
         raise NotImplementedError
@@ -65,6 +66,8 @@ class ScriptedLLM:
     async def generate_report(self, request: ReportRequest) -> ReportResult:
         marker = request.items[0].question_text
         self.report_calls.append(marker)
+        if marker in self.on_report:
+            self.on_report[marker]()
         if FAIL_MARKER in marker:
             raise LLMUnavailableError("scripted failure")
         return ReportResult(
@@ -352,6 +355,48 @@ async def test_report_llm_failure_goes_to_dlq_after_retries_and_fails_session(ct
         (session_idx,),
         [("FAILED",)],
     )
+    assert query(
+        ctx.conninfo,
+        "SELECT count(*) FROM interview_reports WHERE session_idx = %s",
+        (session_idx,),
+    ) == [(0,)]
+
+
+async def test_user_deleted_during_report_generation_is_skipped(ctx: Ctx):
+    """리포트 LLM 호출 중 회원 탈퇴 → 저장은 FK 위반으로 실패하고, 재시도에서 건너뛴다.
+    processed_events는 건너뛸 때만 남는다(DLQ 경로는 기록하지 않는다)."""
+    marker = f"탈퇴 질문 {uuid.uuid4()}"
+    user_idx, session_idx, _ = seed_session(
+        ctx.conninfo, [marker], statuses=["COMPLETED"], scores=["70"]
+    )
+
+    def withdraw() -> None:
+        with psycopg.connect(ctx.conninfo, autocommit=True) as conn:
+            conn.execute("DELETE FROM users WHERE idx = %s", (user_idx,))
+
+    ctx.llm.on_report[marker] = withdraw
+    event_id = uuid.uuid4()
+    value = envelope(
+        "INTERVIEW_COMPLETED",
+        completed_payload(user_idx, session_idx, 1),
+        event_id=event_id,
+        trace_id="trace-withdraw",
+    )
+    await send(
+        ctx,
+        "interview.completed",
+        value,
+        str(session_idx).encode(),
+        input_headers("trace-withdraw", event_id),
+    )
+
+    await wait_db(
+        ctx.conninfo,
+        "SELECT consumer_group FROM processed_events WHERE event_id = %s",
+        (event_id,),
+        [("ai-report-generator",)],
+    )
+    assert ctx.llm.report_calls.count(marker) == 1
     assert query(
         ctx.conninfo,
         "SELECT count(*) FROM interview_reports WHERE session_idx = %s",
