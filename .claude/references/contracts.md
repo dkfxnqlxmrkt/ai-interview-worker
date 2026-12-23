@@ -278,5 +278,6 @@ processed_events   (event_id UUID, consumer_group VARCHAR(100), processed_at) --
   - 처리를 시작할 때 이미 세션이 COMPLETED이고 리포트가 있던 새 이벤트(재발행) → 발행하지 않음(중복 SSE·이메일 방지).
   - `interview.completed` DLQ 훅: 세션 COMPLETED + 리포트 있음 → COMPLETED 발행(알림 누락 방지) / 세션 없음·IN_PROGRESS·리포트 없는 COMPLETED·점수 없는 리포트가 있는 COMPLETED(정상 흐름에선 생기지 않음) → 발행 안 함 / 그 외 → 세션 FAILED 전환 후 FAILED 발행(Core API 타임아웃 SSE와의 중복은 수용).
 - **리포트 워커 직접 채점 실패:** 원인(LLM·DB)과 관계없이 claim한 문항을 `FAILED`로 돌려놓고 재시도한다(ANALYZING으로 남기면 재시도 때 레이스 가드가 그 문항을 다시 기다려 예산을 소모). 처리 중 취소(리밸런스 등)돼도 이번 처리에서 인수한 문항은 `FAILED`로 돌려놓는다. 인수할 때 이미 `ANALYZING`이던 문항은 다른 쪽이 채점 중일 수 있어 그대로 둔다.
+- **세션이 삭제된 이벤트(AIS-87):** 회원 탈퇴로 세션이 지워졌으면 두 Consumer 모두 경고 로그를 남기고 `processed_events`만 기록한 뒤 건너뛴다(DLQ·`report.generated` 없음). 리포트 생성 중에 지워지면 저장이 실패하고 재시도에서 건너뛴다. 세션은 있는데 문항이 없으면 계약 위반으로 DLQ. 한계: 마지막 시도 도중에 탈퇴하고 그 시도가 실패하면(재시도 소진·처리 예산 초과) DLQ로 간다.
 - **태그 검증 실패:** 잘못된 태그 항목만 버리고 점수·피드백은 정상 저장한다. 감정은 점수에 반영하지 않는다.
 - **answer DLQ 훅:** 계약 위반이 아닌 경우에만 문항(`qaLogId` + `sessionId` 일치)을 `FAILED`로 바꾼다.

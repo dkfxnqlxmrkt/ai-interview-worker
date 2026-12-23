@@ -10,7 +10,7 @@ from app.consumers.events import ReportGeneratedPayload
 class Outcome(StrEnum):
     PROCESSED = "PROCESSED"  # 이번 처리로 DB에 반영했다
     DUPLICATE = "DUPLICATE"  # processed_events에 이미 있다 (중복 이벤트)
-    SKIPPED = "SKIPPED"  # 처리할 것이 없다 (이미 채점됨·SKIPPED 문항·다른 쪽이 인수)
+    SKIPPED = "SKIPPED"  # 처리할 것이 없다 (이미 채점됨·SKIPPED 문항·다른 쪽이 인수·세션 삭제)
     REPUBLISH = "REPUBLISH"  # 이미 반영돼 있으나 report.generated는 다시 발행해야 한다
 
 

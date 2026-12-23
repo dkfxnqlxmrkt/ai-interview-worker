@@ -179,6 +179,12 @@ def processed(conninfo: str, event_id: uuid.UUID) -> list[str]:
     return [row[0] for row in rows]
 
 
+def delete_user(conninfo: str, user_idx: int) -> None:
+    """회원 탈퇴. 세션·문항·리포트가 CASCADE로 함께 지워진다."""
+    with psycopg.connect(conninfo, autocommit=True) as conn:
+        conn.execute("DELETE FROM users WHERE idx = %s", (user_idx,))
+
+
 def answer_payload(session_idx: int, qa_idx: int, user_idx: int = 1) -> AnswerSubmittedPayload:
     return AnswerSubmittedPayload(
         session_id=session_idx,
@@ -578,8 +584,42 @@ async def test_report_invalid_session(repo, postgres):
     service = report_service(repo, StubLLM())
     with pytest.raises(InvalidEventError):
         await service.process(uuid.uuid4(), completed_payload(in_progress, user_idx, 0))
-    with pytest.raises(InvalidEventError):
-        await service.process(uuid.uuid4(), completed_payload(10**12, user_idx, 0))
+
+
+async def test_deleted_user_events_are_skipped(repo, postgres):
+    """회원 탈퇴로 세션이 지워진 뒤 받은 이벤트: 오류 없이 건너뛰고 processed만 기록한다."""
+    user_idx, session_idx, [qa_idx] = seed_session(postgres.conninfo, ["PENDING"])
+    delete_user(postgres.conninfo, user_idx)
+    llm = StubLLM()
+    answer_event, report_event = uuid.uuid4(), uuid.uuid4()
+
+    answer = await AnswerScoringService(repo, llm).process(
+        answer_event, answer_payload(session_idx, qa_idx, user_idx)
+    )
+    report = await report_service(repo, llm).process(
+        report_event, completed_payload(session_idx, user_idx, 1)
+    )
+
+    assert answer.outcome == report.outcome == Outcome.SKIPPED
+    assert report.publication is None
+    assert processed(postgres.conninfo, answer_event) == [ANSWER_GROUP]
+    assert processed(postgres.conninfo, report_event) == [REPORT_GROUP]
+    assert llm.evaluate_calls == [] and llm.report_calls == []
+
+
+async def test_user_deleted_during_answer_scoring_is_skipped(repo, postgres):
+    user_idx, session_idx, [qa_idx] = seed_session(postgres.conninfo, ["PENDING"])
+    llm = StubLLM()
+
+    async def withdraw():
+        delete_user(postgres.conninfo, user_idx)
+
+    llm.on_evaluate = withdraw
+    result = await AnswerScoringService(repo, llm).process(
+        uuid.uuid4(), answer_payload(session_idx, qa_idx, user_idx)
+    )
+    assert result.outcome == Outcome.SKIPPED
+    assert qa_state(postgres.conninfo, qa_idx) is None
 
 
 async def test_report_race_guard_waits_for_answer_consumer(repo, postgres):
