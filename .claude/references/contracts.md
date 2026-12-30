@@ -14,7 +14,7 @@ AI Worker가 지켜야 하는 외부 계약(API·Kafka·DB)을 Confluence 설계
 
 **기계 검증 원본**은 backend `src/test/resources/contracts/`(JSON Schema 2020-12와 예시, README에 규칙)다. 1장 API·2장 이벤트 본문은 `tests/unit/test_contracts.py`(+ 통합 테스트의 `assert_contract`)가 이 폴더로 검증한다. 계약을 바꿀 때는 원본 문서 → backend 계약 폴더 → 이 레포 순서다(이 레포에서 계약 파일을 만들거나 고치지 않는다).
 
-마지막 동기화: 2026-12-30 (3-1 v13, 3-2 v35, 3-3 v27, 4-2 v6, 4-3 v2)
+마지막 동기화: 2026-12-30 (3-1 v14, 3-2 v36, 3-3 v28, 4-2 v6, 4-3 v2)
 
 ---
 
@@ -99,7 +99,7 @@ Core API는 본문을 해석하지 않고 상태 코드로만 처리한다(4xx·
 | `report.generated` | **Worker**, Core API(분석 타임아웃 `FAILED`) | `userId` | 알림 서비스. 화면 알림은 그룹 없이, 이메일은 `notification-email` | `report.generated.dlq` |
 
 - Worker는 `user.withdrawn`(회원 탈퇴)을 읽지 않는다. 면접 기록은 Core API가 이 이벤트를 받아 지운다(3-3 문서 3-1).
-- 위 토픽은 Core API가 선언한다(파티션 3, 복제 1). **Worker는 토픽을 만들지 않고 자동 생성에 의존하지 않는다.**
+- 위 토픽은 Core API가 선언한다(파티션 3, 복제 1. `user.withdrawn`은 계정 서비스가 선언·발행한다). **Worker는 토픽을 만들지 않고 자동 생성에 의존하지 않는다.**
 - DLQ 이름은 `<원본>.dlq`, 원본과 **같은 파티션**에 적재한다.
 - 파티션이 3개이므로 Worker Pod는 3개까지만 병렬 소비 효과가 있다. (4-3 문서 k6 시나리오 2)
 
@@ -219,7 +219,7 @@ interview_knowledge (idx, occupation, experience, intent_category, question_text
 processed_events   (event_id UUID, consumer_group VARCHAR(100), processed_at) -- PK(event_id, consumer_group)
 ```
 
-- `user_idx`는 회원 번호만 담는다. 회원 테이블은 계정 서비스(`ai-interview-account`) 소유이고 외래 키가 없다(V11, AIS-99). Worker는 회원 테이블을 읽거나 쓰지 않는다.
+- `user_idx`는 회원 번호만 담는다. 회원 테이블은 계정 서비스(`ai-interview-account`)의 전용 DB(`ai_interview_account`)에 있다. 면접 DB에는 외래 키(V11, AIS-99)도 테이블(V12, AIS-101)도 없다. Worker는 회원 데이터를 읽거나 쓰지 않는다.
 - `knowledge_idx`는 FK가 없는 논리 참조다(ETL `TRUNCATE` 재적재 호환). 없는 idx일 수 있으므로 조회 결과가 비어도 실패하지 않게 한다.
 - `category_scores`: `{"expertise", "logic", "communication", "attitude"}`, 각 0~100. `score`·`total_score`는 0~100, 소수 둘째 자리.
 - V5(3-1 문서 6장, AIS-67): 리포트 네 컬럼 NOT NULL에 CHECK 추가 — `category_scores`는 네 범주가 모두 JSON 숫자인 객체, `strengths`·`weaknesses`는 JSON 배열(빈 배열 허용). 점수 범위(0~100)는 DB가 아니라 Worker 검증(pydantic)과 계약 테스트가 맡는다.
