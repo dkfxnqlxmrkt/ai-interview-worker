@@ -25,7 +25,8 @@
   리포트 워커 모두 다시 claim할 수 있고, answer DLQ 훅은 ANALYZING을 FAILED로 바꾼다.
   리포트 워커의 직접 채점은 취소될 때 문항을 FAILED로 돌려놓아 재전달이 레이스 가드(60s)를
   기다리지 않게 한다(인수할 때 이미 ANALYZING이던 문항과 프로세스 강제 종료는 제외).
-- 발행: 브로커 버퍼에 들어간 레코드가 늦게 전송될 수 있으나 eventId가 결정적이라 Core API가 거른다.
+- 발행: 브로커 버퍼에 들어간 레코드가 늦게 전송될 수 있으나 eventId가 결정적이라 중복은 걸러진다
+  (이메일은 알림 서비스의 processed_events, 화면 알림은 프론트엔드의 SSE id).
 - 바깥 취소(리밸런스·종료)는 `asyncio.timeout`이 TimeoutError로 바꾸지 않으므로 그대로 전파된다.
 """
 

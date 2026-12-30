@@ -54,11 +54,11 @@ infra Kafka에는 리스너가 둘 있다: 호스트용 `localhost:9092`, compos
 
 ### infra compose `app` 프로필 (기본)
 
-infra 레포에서 띄운다. compose가 이 레포를 빌드하고, infra `.env`를 `env_file`로 넘기며, 컨테이너 안 주소(`DB_HOST=postgres`, `KAFKA_BOOTSTRAP_SERVERS=kafka:29092`, `OLLAMA_BASE_URL=http://host.docker.internal:11434`)를 덮어쓴다. 명령·서비스 구성의 원본은 infra `CLAUDE.md`와 `docker-compose.yml`이다.
+infra 레포에서 띄운다. compose가 이 레포를 빌드한다. infra `.env`를 `env_file`로 넘기지 않고 필요한 값만 `environment`로 준다(`DB_HOST=postgres`, `KAFKA_BOOTSTRAP_SERVERS=kafka:29092` 등). DB는 관리자 권한이 없는 `ai_interview_app` 계정으로 붙고, 비밀번호는 `INTERVIEW_DB_PASSWORD`(없으면 `DB_PASSWORD`)다. LLM 등 선택 설정은 셸 변수나 `.env`에 값이 있을 때만 넘어간다. `.env`로 바꿀 새 설정은 compose에도 키를 추가해야 한다. 명령·서비스 구성의 원본은 infra `CLAUDE.md`와 `docker-compose.yml`이다.
 
 ```bash
 cd ../ai-interview-infra
-docker compose --profile app up -d --build                      # postgres·kafka + backend·worker
+docker compose --profile app up -d --build                      # postgres·kafka + account·backend·worker·notification
 LLM_PROVIDER=fake docker compose --profile app up -d --build    # Ollama 없이 (worker fake 모드)
 docker compose --profile app ps                                 # healthy 확인 (worker healthcheck: GET /health)
 ```
@@ -68,12 +68,13 @@ docker compose --profile app ps                                 # healthy 확인
 
 ### 단독 `docker run`
 
-이 레포에서 만든 이미지를 infra compose 네트워크(`ai-interview-infra_default`, infra postgres·kafka가 떠 있어야 한다)에 붙인다. 비밀값은 infra `.env`를 `--env-file`로 넘긴다(Docker가 읽으며 이미지에는 들어가지 않는다). `-e`로 준 값이 `--env-file` 값보다 우선한다.
+이 레포에서 만든 이미지를 infra compose 네트워크(`ai-interview-infra_default`, infra postgres·kafka가 떠 있어야 한다)에 붙인다. 비밀값은 infra `.env`를 `--env-file`로 넘긴다(Docker가 읽으며 이미지에는 들어가지 않는다). `-e`로 준 값이 `--env-file` 값보다 우선한다. `.env`의 `DB_USER`는 관리자 계정이라 compose처럼 `-e DB_USER=ai_interview_app`으로 덮어쓴다(이 계정은 infra의 `interview-db-init`이 만든다). `INTERVIEW_DB_PASSWORD`를 따로 두었으면 `-e DB_PASSWORD=...`로 그 값을 준다. `--env-file`은 다른 서비스의 비밀값(`JWT_PRIVATE_KEY` 등)까지 컨테이너에 넣으므로 로컬 확인에만 쓴다.
 
 ```bash
 docker run --rm --network ai-interview-infra_default -p 8000:8000 \
   --env-file ../ai-interview-infra/.env \
   -e DB_HOST=postgres -e KAFKA_BOOTSTRAP_SERVERS=kafka:29092 \
+  -e DB_USER=ai_interview_app \
   -e LLM_PROVIDER=fake \
   ai-interview-worker:local
 ```

@@ -36,7 +36,7 @@ HEADER_RETRY_COUNT = "X-Retry-Count"
 
 # report.generated의 eventId를 원본 이벤트에서 결정적으로 만들기 위한 네임스페이스.
 # 같은 원본 이벤트를 다시 처리해 재발행해도 eventId가 같으므로
-# Core API의 processed_events가 중복을 막는다.
+# 이메일은 알림 서비스의 processed_events가, 화면 알림은 프론트엔드가 SSE id로 중복을 거른다.
 REPORT_EVENT_NAMESPACE = uuid.UUID("6f1c2a3e-8a8f-4b55-9a3e-2b7d4c1e0a90")
 
 

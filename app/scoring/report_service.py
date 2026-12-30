@@ -28,7 +28,7 @@ DLQ 훅(`on_dead_letter`, 결정은 policy.dead_letter_action):
 - ANALYZING → FAILED로 바꿨거나 이미 FAILED → report.generated(FAILED)
 - 세션 COMPLETED + 리포트 있음 → report.generated(COMPLETED) — 커밋 후 발행만 실패해 DLQ로
   간 경우 알림이 빠지지 않게 한다. eventId가 (원본 eventId, status)로 결정적이라
-  중복은 Core API가 거른다.
+  이메일은 알림 서비스의 processed_events가, 화면 알림은 프론트엔드가 SSE id로 중복을 거른다.
 - 세션 없음·IN_PROGRESS → 발행하지 않는다
 
 점수 없는 리포트 가드(AIS-67, report.generated 계약: COMPLETED면 reportId·totalScore가 값):
