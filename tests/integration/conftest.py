@@ -8,6 +8,7 @@
 - Docker나 backend 레포가 없으면 사유를 남기고 건너뛴다.
 """
 
+import itertools
 import re
 from collections.abc import AsyncIterator, Iterator, Sequence
 from dataclasses import dataclass
@@ -41,6 +42,13 @@ COMBO_REPO_OTHER_OCC = (Occupation.BM, Experience.EXPERIENCED)  # 다른 직군,
 COMBO_SEMANTIC = (Occupation.PS, Experience.EXPERIENCED)  # 실제 모델 유사도 정렬
 COMBO_E2E = (Occupation.RND, Experience.EXPERIENCED)  # 엔드투엔드
 COMBO_EMPTY = (Occupation.MM, Experience.NEW)  # 아무도 시드하지 않는다
+
+_user_numbers = itertools.count(1)
+
+
+def next_user_idx() -> int:
+    """테스트끼리 겹치지 않는 회원 번호. 회원 테이블은 계정 서비스에 있어 행을 만들지 않는다."""
+    return next(_user_numbers)
 
 
 def migration_files(directory: Path = MIGRATION_DIR) -> list[Path]:

@@ -14,7 +14,7 @@ AI Worker가 지켜야 하는 외부 계약(API·Kafka·DB)을 Confluence 설계
 
 **기계 검증 원본**은 backend `src/test/resources/contracts/`(JSON Schema 2020-12와 예시, README에 규칙)다. 1장 API·2장 이벤트 본문은 `tests/unit/test_contracts.py`(+ 통합 테스트의 `assert_contract`)가 이 폴더로 검증한다. 계약을 바꿀 때는 원본 문서 → backend 계약 폴더 → 이 레포 순서다(이 레포에서 계약 파일을 만들거나 고치지 않는다).
 
-마지막 동기화: 2026-12-22 (3-1 v7, 3-2 v21, 3-3 v20, 4-2 v6, 4-3 v2)
+마지막 동기화: 2026-12-30 (3-1 v13, 3-2 v35, 3-3 v27, 4-2 v6, 4-3 v2)
 
 ---
 
@@ -96,9 +96,10 @@ Core API는 본문을 해석하지 않고 상태 코드로만 처리한다(4xx·
 | --- | --- | --- | --- | --- |
 | `answer.submitted` | Core API | `sessionId` | `ai-answer-analyzer` (Worker) | `answer.submitted.dlq` |
 | `interview.completed` | Core API | `sessionId` | `ai-report-generator` (Worker) | `interview.completed.dlq` |
-| `report.generated` | **Worker** | `userId` | `notification-sender` (Core API) | `report.generated.dlq` |
+| `report.generated` | **Worker**, Core API(분석 타임아웃 `FAILED`) | `userId` | 알림 서비스. 화면 알림은 그룹 없이, 이메일은 `notification-email` | `report.generated.dlq` |
 
-- 토픽은 Core API가 선언한다(파티션 3, 복제 1). **Worker는 토픽을 만들지 않고 자동 생성에 의존하지 않는다.**
+- Worker는 `user.withdrawn`(회원 탈퇴)을 읽지 않는다. 면접 기록은 Core API가 이 이벤트를 받아 지운다(3-3 문서 3-1).
+- 위 토픽은 Core API가 선언한다(파티션 3, 복제 1). **Worker는 토픽을 만들지 않고 자동 생성에 의존하지 않는다.**
 - DLQ 이름은 `<원본>.dlq`, 원본과 **같은 파티션**에 적재한다.
 - 파티션이 3개이므로 Worker Pod는 3개까지만 병렬 소비 효과가 있다. (4-3 문서 k6 시나리오 2)
 
@@ -114,8 +115,8 @@ Core API는 본문을 해석하지 않고 상태 코드로만 처리한다(4xx·
 - 본문 `traceId`도 `^[A-Za-z0-9-]{1,64}$` 형식이다. 어기면 계약 위반으로 재시도 없이 DLQ. (4-2 문서 1-1, AIS-68)
 - 키는 문자열, 값은 UTF-8 JSON. `__TypeId__` 같은 타입 헤더는 없다.
 - `occurredAt`은 오프셋 포함 ISO-8601(`+09:00`).
-- `eventId`: `interview.completed`는 Core API가 재발행할 때마다 새로 만든다(3-3 문서 2-2). `report.generated`는 Worker가 (원본 eventId, status)로 결정적 UUID(uuid5)를 만든다 — 같은 원본 이벤트를 재처리·재발행해도 eventId가 같아 Core API `processed_events`가 중복을 거른다.
-- 이메일 등 개인정보를 이벤트에 넣지 않는다.
+- `eventId`: `interview.completed`는 Core API가 재발행할 때마다 새로 만든다(3-3 문서 2-2). `report.generated`는 Worker가 (원본 eventId, status)로 결정적 UUID(uuid5)를 만든다 — 같은 원본 이벤트를 재처리·재발행해도 eventId가 같아 이메일은 알림 서비스의 `processed_events`가, 화면 알림은 프론트엔드가 SSE `id`로 중복을 거른다.
+- 이메일 등 개인정보를 이벤트에 넣지 않는다. 필요한 서비스가 계정의 내부 API(3-2 문서 4장)로 조회한다.
 
 ### 이벤트 본문
 
@@ -125,12 +126,12 @@ Core API는 본문을 해석하지 않고 상태 코드로만 처리한다(4xx·
 | --- | --- |
 | `ANSWER_SUBMITTED` | `sessionId, userId, qaLogId, step, occupation, experience, questionText, answerText` |
 | `INTERVIEW_COMPLETED` | `sessionId, userId, occupation, experience, totalQuestions` (`SKIPPED` 제외 문항 수). 같은 세션에 재발행될 수 있음(아래 `finish` 재호출) |
-| `REPORT_GENERATED` (Worker 발행) | `sessionId, userId, reportId, totalScore, status` — `status`는 `COMPLETED`/`FAILED`, `FAILED`면 `reportId`·`totalScore`는 `null` |
+| `REPORT_GENERATED` (Worker 발행, 분석 타임아웃은 Core API) | `sessionId, userId, reportId, totalScore, status` — `status`는 `COMPLETED`/`FAILED`, `FAILED`면 `reportId`·`totalScore`는 `null` |
 
 ### 정합성 정책
 
 1. **커밋 후 발행:** `report.generated`는 DB 커밋이 확정된 뒤 발행한다. Producer `acks=all`, `enable.idempotence=true`.
-2. **멱등성:** 모든 Consumer는 비즈니스 로직과 **같은 트랜잭션**에서
+2. **멱등성:** Worker의 두 Consumer는 비즈니스 로직과 **같은 트랜잭션**에서
    `INSERT INTO processed_events (event_id, consumer_group) VALUES (:eventId, :group) ON CONFLICT DO NOTHING`
    을 실행하고, 반영 행이 0이면 즉시 건너뛴다. 자기 Consumer Group 이름으로만 기록한다.
 3. **레이스 컨디션 가드 (`interview.completed`):** 리포트 생성 전 세션의 `analysis_status IN ('PENDING','ANALYZING')` 문항을 확인 → 짧게 대기(Backoff) → 여전히 `PENDING`인 문항과 `FAILED` 문항(`answer.submitted` 처리가 DLQ로 간 문항)을 리포트 워커가 **직접 채점**한 뒤 리포트 생성. `SKIPPED`는 제외. 그래서 `finish` 재호출로 재분석하면 채점에 실패했던 문항도 다시 채점된다.
@@ -166,7 +167,7 @@ Core API와 같은 PostgreSQL을 쓴다. **스키마는 backend Flyway가 원본
 | `interview_sessions` | `status → FAILED` | `interview.completed` DLQ 적재 시 |
 | `processed_events` | `(event_id, 자기 consumer_group)` | 각 Consumer |
 
-Core API 소유(쓰지 않음): 세션 생성·`IN_PROGRESS → ANALYZING`·`IN_PROGRESS → NO_ANSWER`·`finished_at`, 문항 질문 행(`question_*`, `knowledge_idx`), 답변(`answer_text`, `answer_word_count`, `answer_time_sec`), `SKIPPED` 처리, 분석 타임아웃 `FAILED`.
+Core API 소유(쓰지 않음): 세션 생성·`IN_PROGRESS → ANALYZING`·`IN_PROGRESS → NO_ANSWER`·`finished_at`, 문항 질문 행(`question_*`, `knowledge_idx`), 답변(`answer_text`, `answer_word_count`, `answer_time_sec`), `SKIPPED` 처리, 분석 타임아웃 `FAILED`, 탈퇴 회원의 세션 삭제(문답·리포트 포함)와 `withdrawn_users`.
 
 ### `answer_intents`·`answer_emotions` JSON 형식 (3-3 문서 6-6, AIS-46)
 
@@ -200,7 +201,7 @@ AI Hub 라벨링 데이터의 `answer.intent`·`answer.emotion`과 같은 형식
 - `NO_ANSWER`(AIS-80): 내용이 있는 답변이 없으면 Core API가 이 상태로 끝내고 `interview.completed`를 발행하지 않는다. 이미 제출된 빈 답변의 `answer.submitted` 채점은 그대로 한다.
 - `ABANDONED`(AIS-82): 24시간이 지난 `IN_PROGRESS` 세션을 Core API가 응답할 때만 계산하는 값이다. DB `status`는 `IN_PROGRESS` 그대로다.
 - 상태 변경은 **조건부 갱신**(`UPDATE ... WHERE status = :expected`)으로 해서 동시 요청 시 한쪽만 성공하게 한다.
-- **분석 타임아웃 (3-3 문서 4-4):** Core API 스케줄러가 1분마다 `ANALYZING`이고 `finished_at`부터 10분이 지난 세션을 `FAILED`로 바꾸고 SSE `REPORT_FAILED`를 보낸다. 재발행하면 `finished_at`이 갱신돼 다시 센다. 리포트 생성은 그 안에 끝나야 한다.
+- **분석 타임아웃 (3-3 문서 4-4):** Core API 스케줄러가 1분마다 `ANALYZING`이고 `finished_at`부터 10분이 지난 세션을 `FAILED`로 바꾸고, 커밋한 뒤 `report.generated`(`status: FAILED`)를 발행한다. 재발행하면 `finished_at`이 갱신돼 다시 센다. 리포트 생성은 그 안에 끝나야 한다.
 - **`finish` 재호출 (3-3 문서 4-3):** `ANALYZING`이면 `finished_at`부터 1분(`app.interview.reanalysis-interval`)이 지났을 때만 `finished_at`을 갱신하고 `interview.completed`를 새 eventId로 재발행한다. `FAILED`면 `ANALYZING`으로 바꾸고 재발행. `COMPLETED`·`NO_ANSWER`·`ABANDONED`면 409. 따라서 처리가 1분을 넘으면 같은 세션 이벤트가 파티션에 더 쌓일 수 있다.
 
 ### 주요 테이블 (Worker 관련 컬럼)
@@ -218,6 +219,7 @@ interview_knowledge (idx, occupation, experience, intent_category, question_text
 processed_events   (event_id UUID, consumer_group VARCHAR(100), processed_at) -- PK(event_id, consumer_group)
 ```
 
+- `user_idx`는 회원 번호만 담는다. 회원 테이블은 계정 서비스(`ai-interview-account`) 소유이고 외래 키가 없다(V11, AIS-99). Worker는 회원 테이블을 읽거나 쓰지 않는다.
 - `knowledge_idx`는 FK가 없는 논리 참조다(ETL `TRUNCATE` 재적재 호환). 없는 idx일 수 있으므로 조회 결과가 비어도 실패하지 않게 한다.
 - `category_scores`: `{"expertise", "logic", "communication", "attitude"}`, 각 0~100. `score`·`total_score`는 0~100, 소수 둘째 자리.
 - V5(3-1 문서 6장, AIS-67): 리포트 네 컬럼 NOT NULL에 CHECK 추가 — `category_scores`는 네 범주가 모두 JSON 숫자인 객체, `strengths`·`weaknesses`는 JSON 배열(빈 배열 허용). 점수 범위(0~100)는 DB가 아니라 Worker 검증(pydantic)과 계약 테스트가 맡는다.
@@ -249,11 +251,11 @@ processed_events   (event_id UUID, consumer_group VARCHAR(100), processed_at) --
 - 레포 간 계약 테스트(4-3 문서 1-1, AIS-31): `pytest` + `jsonschema`로 질문 API 응답·오류 응답, 요청 예시 수용, 발행하는 `report.generated`(COMPLETED·FAILED)를 스키마로 검증하고 backend 예시 이벤트를 Consumer가 파싱하는지 본다. 음성 확인(필수 필드 누락·타입 변경·추가 필드는 실패)도 한다. CI는 backend `develop`의 계약 폴더를 읽고, 없으면 실패한다(건너뛰지 않음).
 - AIS-22 DoD: 강제 오류 → 3회 재시도 → DLQ, 세션 `FAILED`·`report.generated(FAILED)` / 마지막 답변과 종료 이벤트 동시 발생 시 누락 없이 리포트 생성
 
-## 6. 알림 처리 (3-3 문서 5장, Core API)
+## 6. 알림 처리 (3-3 문서 5장, 알림 서비스)
 
-- Core API(`notification-sender`)는 `report.generated`를 eventId로 멱등 처리(`processed_events`)한 뒤 커밋 후 SSE `REPORT_READY`(COMPLETED)·`REPORT_FAILED`(FAILED)를 보낸다. 연결이 없으면 보내지 않고 클라이언트가 조회 API로 확인한다.
-- COMPLETED이고 이메일 알림이 켜져 있으면 비동기로 메일을 보낸다. 3회 실패해도 메시지를 다시 처리하지 않는다(SSE 중복 방지).
-- 같은 eventId는 한 번만 알림이 나간다. **다른 eventId로 같은 세션의 COMPLETED를 다시 발행하면 SSE·이메일이 중복된다.**
+- 알림 서비스(`ai-interview-notification`)의 모든 Pod가 `report.generated`를 그룹 없이 읽고, 그 사용자의 연결을 가진 Pod가 SSE `REPORT_READY`(COMPLETED)·`REPORT_FAILED`(FAILED)를 보낸다. 연결이 없으면 보내지 않고 클라이언트가 조회 API로 확인한다. `processed_events`·DLQ를 쓰지 않고, 같은 eventId가 다시 오면 화면이 SSE `id`로 거른다.
+- COMPLETED이고 이메일 알림이 켜져 있으면 `notification-email` 그룹으로 한 Pod만 메일을 보낸다. 알림 서비스 전용 DB의 `processed_events`로 멱등 처리하고, 실패하면 1초 → 2초 → 4초 재시도 후 DLQ로 보낸다. 연락처가 404(탈퇴)면 보내지 않고 끝낸다.
+- 같은 eventId는 한 번만 알림이 나간다(메일은 발송 직후 커밋 전에 Pod가 죽으면 드물게 한 번 더 갈 수 있다). **다른 eventId로 같은 세션의 COMPLETED를 다시 발행하면 SSE·이메일이 중복된다.**
 
 ## 7. Worker 구현 결정 (AIS-22, 3-3 문서 6장)
 

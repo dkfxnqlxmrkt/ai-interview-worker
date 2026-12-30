@@ -1,7 +1,7 @@
 """PgInterviewRepository·AnswerScoringService·ReportService를 실제 PostgreSQL
 (backend Flyway 스키마)에 붙여 검증한다. LLM은 이 파일의 가짜 어댑터를 쓴다.
 
-시드는 테스트마다 새로 만든다 (users → interview_sessions → interview_qa_logs).
+시드는 테스트마다 새로 만든다 (interview_sessions → interview_qa_logs).
 """
 
 import asyncio
@@ -37,7 +37,7 @@ from app.scoring.answer_service import AnswerScoringService
 from app.scoring.policy import ReportNotReadyError
 from app.scoring.report_service import ReportService
 from app.scoring.results import Outcome
-from tests.integration.conftest import SeedRow, insert_knowledge, unit_vector
+from tests.integration.conftest import SeedRow, insert_knowledge, next_user_idx, unit_vector
 
 pytestmark = pytest.mark.integration
 
@@ -116,10 +116,7 @@ def seed_session(
 ) -> tuple[int, int, list[int]]:
     """(user_idx, session_idx, [qa_log_idx...]) — 문항 step은 1부터."""
     with psycopg.connect(conninfo, autocommit=True) as conn:
-        user_idx = conn.execute(
-            "INSERT INTO users (name, email) VALUES (%s, %s) RETURNING idx",
-            ("테스트", f"{uuid.uuid4()}@example.com"),
-        ).fetchone()[0]
+        user_idx = next_user_idx()
         session_idx = conn.execute(
             "INSERT INTO interview_sessions (user_idx, occupation, experience, status) "
             "VALUES (%s, 'ICT', 'NEW', %s) RETURNING idx",
