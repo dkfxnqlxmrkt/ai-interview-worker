@@ -32,6 +32,7 @@ from app.llm.base import (
     ReportRequest,
     ReportResult,
 )
+from tests.integration.conftest import next_user_idx
 from tests.integration.kafka_support import (
     WAIT_SECONDS,
     collect,
@@ -193,10 +194,7 @@ def seed_session(
 ) -> Seeded:
     """Core API finish 이후 상태를 만든다. SKIPPED 문항은 미답변(answer_text NULL)."""
     with psycopg.connect(conninfo, autocommit=True) as conn:
-        user_idx = conn.execute(
-            "INSERT INTO users (name, email) VALUES (%s, %s) RETURNING idx",
-            ("테스트", f"{uuid.uuid4()}@example.com"),
-        ).fetchone()[0]
+        user_idx = next_user_idx()
         session_idx = conn.execute(
             "INSERT INTO interview_sessions (user_idx, occupation, experience, status, "
             "finished_at) VALUES (%s, 'ICT', 'NEW', %s, NOW() - INTERVAL '1 minute') "

@@ -29,6 +29,7 @@ from app.llm.base import (
     ReportResult,
 )
 from tests.contracts import assert_contract
+from tests.integration.conftest import next_user_idx
 from tests.integration.kafka_support import (
     WAIT_SECONDS,
     collect,
@@ -125,10 +126,7 @@ def seed_session(
 ) -> tuple[int, int, list[int]]:
     """(user_idx, session_idx, [qa_idx...]). 세션은 ANALYZING(Core API finish 이후)."""
     with psycopg.connect(conninfo, autocommit=True) as conn:
-        user_idx = conn.execute(
-            "INSERT INTO users (name, email) VALUES (%s, %s) RETURNING idx",
-            ("테스트", f"{uuid.uuid4()}@example.com"),
-        ).fetchone()[0]
+        user_idx = next_user_idx()
         session_idx = conn.execute(
             "INSERT INTO interview_sessions (user_idx, occupation, experience, status) "
             "VALUES (%s, 'ICT', 'NEW', 'ANALYZING') RETURNING idx",
