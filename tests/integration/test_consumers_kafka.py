@@ -363,7 +363,7 @@ async def test_report_llm_failure_goes_to_dlq_after_retries_and_fails_session(ct
 
 
 async def test_user_deleted_during_report_generation_is_skipped(ctx: Ctx):
-    """리포트 LLM 호출 중 회원 탈퇴 → 저장은 FK 위반으로 실패하고, 재시도에서 건너뛴다.
+    """리포트 LLM 호출 중 회원 탈퇴로 세션 삭제 → 저장은 FK 위반으로 실패하고, 재시도에서 건너뛴다.
     processed_events는 건너뛸 때만 남는다(DLQ 경로는 기록하지 않는다)."""
     marker = f"탈퇴 질문 {uuid.uuid4()}"
     user_idx, session_idx, _ = seed_session(
@@ -372,7 +372,7 @@ async def test_user_deleted_during_report_generation_is_skipped(ctx: Ctx):
 
     def withdraw() -> None:
         with psycopg.connect(ctx.conninfo, autocommit=True) as conn:
-            conn.execute("DELETE FROM users WHERE idx = %s", (user_idx,))
+            conn.execute("DELETE FROM interview_sessions WHERE user_idx = %s", (user_idx,))
 
     ctx.llm.on_report[marker] = withdraw
     event_id = uuid.uuid4()

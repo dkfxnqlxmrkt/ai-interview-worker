@@ -4,7 +4,7 @@
 흐름 (contracts.md 2장 정합성 정책 3, Consumer별 처리):
 1. processed_events에 있으면: 세션 COMPLETED + 리포트 있음 → REPUBLISH(발행만 다시),
    아니면 DUPLICATE
-2. 세션 없음(회원 탈퇴 CASCADE) → 경고 로그 후 SKIPPED, 발행하지 않는다.
+2. 세션 없음(`user.withdrawn`으로 삭제) → 경고 로그 후 SKIPPED, 발행하지 않는다.
    생성 도중에 지워지면 저장이 실패(FK 위반 등)하고 재시도에서 여기로 온다.
    IN_PROGRESS → InvalidEventError(재시도 없이 DLQ)
 3. 리포트가 이미 있으면(재발행 이벤트) 생성을 건너뛴다.
@@ -320,7 +320,7 @@ class ReportService:
         if not await self._repo.claim_for_analysis(item.idx):
             return  # 조회 후 다른 쪽이 COMPLETED로 끝냈다(아니면 5단계 확인에서 걸린다)
         row = await self._repo.get_qa_log_for_scoring(item.idx)
-        if row is None:  # 세션 삭제(CASCADE)
+        if row is None:  # 세션 삭제(회원 탈퇴)
             return
         try:
             request = build_evaluation_request(row)

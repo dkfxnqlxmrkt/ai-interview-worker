@@ -179,10 +179,10 @@ def processed(conninfo: str, event_id: uuid.UUID) -> list[str]:
     return [row[0] for row in rows]
 
 
-def delete_user(conninfo: str, user_idx: int) -> None:
-    """회원 탈퇴. 세션·문항·리포트가 CASCADE로 함께 지워진다."""
+def delete_user_sessions(conninfo: str, user_idx: int) -> None:
+    """회원 탈퇴 때 면접 서비스가 하는 삭제. 문항·리포트는 세션의 CASCADE로 함께 지워진다."""
     with psycopg.connect(conninfo, autocommit=True) as conn:
-        conn.execute("DELETE FROM users WHERE idx = %s", (user_idx,))
+        conn.execute("DELETE FROM interview_sessions WHERE user_idx = %s", (user_idx,))
 
 
 def answer_payload(session_idx: int, qa_idx: int, user_idx: int = 1) -> AnswerSubmittedPayload:
@@ -589,7 +589,7 @@ async def test_report_invalid_session(repo, postgres):
 async def test_deleted_user_events_are_skipped(repo, postgres):
     """회원 탈퇴로 세션이 지워진 뒤 받은 이벤트: 오류 없이 건너뛰고 processed만 기록한다."""
     user_idx, session_idx, [qa_idx] = seed_session(postgres.conninfo, ["PENDING"])
-    delete_user(postgres.conninfo, user_idx)
+    delete_user_sessions(postgres.conninfo, user_idx)
     llm = StubLLM()
     answer_event, report_event = uuid.uuid4(), uuid.uuid4()
 
@@ -612,7 +612,7 @@ async def test_user_deleted_during_answer_scoring_is_skipped(repo, postgres):
     llm = StubLLM()
 
     async def withdraw():
-        delete_user(postgres.conninfo, user_idx)
+        delete_user_sessions(postgres.conninfo, user_idx)
 
     llm.on_evaluate = withdraw
     result = await AnswerScoringService(repo, llm).process(
