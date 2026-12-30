@@ -2,7 +2,7 @@
 
 흐름 (contracts.md 2장 Consumer별 처리):
 1. processed_events에 있으면 DUPLICATE
-2. 문항 조회. 세션까지 없으면(회원 탈퇴 CASCADE) 경고 로그 후 SKIPPED.
+2. 문항 조회. 세션까지 없으면(`user.withdrawn`으로 삭제) 경고 로그 후 SKIPPED.
    세션은 있는데 문항이 없거나 세션이 이벤트와 다르면 InvalidEventError(재시도 없이 DLQ)
 3. COMPLETED·SKIPPED 문항은 채점하지 않는다(멱등성만 기록)
 4. claim(PENDING·ANALYZING·FAILED → ANALYZING). 실패하면 SKIPPED
