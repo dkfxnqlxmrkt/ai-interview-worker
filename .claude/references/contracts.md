@@ -31,7 +31,7 @@ AI Worker가 지켜야 하는 외부 계약(API·Kafka·DB)을 Confluence 설계
 // 요청
 { "occupation": "ICT", "experience": "EXPERIENCED", "previousQuestions": ["..."] }
 // 응답 200
-{ "questionType": "MAIN", "questionText": "...", "knowledgeId": 8812 }
+{ "questionType": "MAIN", "questionText": "...", "knowledgeId": 8812, "idealAnswerSummary": "..." }
 ```
 
 pgvector에서 직군·경력으로 필터링해 첫 질문을 고른다.
@@ -52,12 +52,13 @@ pgvector에서 직군·경력으로 필터링해 첫 질문을 고른다.
   "previousQuestions": ["..."]
 }
 // 응답 200
-{ "questionType": "FOLLOW_UP", "questionText": "...", "knowledgeId": 8812 }
+{ "questionType": "FOLLOW_UP", "questionText": "...", "knowledgeId": 8812, "idealAnswerSummary": "..." }
 ```
 
 - **꼬리질문 연속 1회 제한:** `qaHistory` 마지막이 `FOLLOW_UP`이면 반드시 `MAIN`을 반환한다.
 - 최대 문항 수 검사는 Core API가 한다. `maxQuestions`·`nextStep`은 남은 문항에 맞춰 질문을 고르는 참고값이다. (기본 5문항에서 본질문 최소 3개)
 - `knowledgeId`: 근거 `interview_knowledge.idx`. 꼬리질문은 **직전 본질문의 값**, 근거가 없으면 `null`.
+- `idealAnswerSummary`(AIS-104, `/first`도 같음): `knowledgeId`가 가리키는 지식의 `answer_summary` 원문. 꼬리질문은 **직전 본질문의 값**, 꼬리질문 생성 실패로 대신 낸 본질문은 그 본질문의 값이다. 근거나 요약이 없으면 `null`이며 키는 생략하지 않는다. Core API가 문항에 저장한다.
 - `answerText`가 빈 문자열이면 무응답이다.
 - `previousQuestions`: `/first`와 같다. 현재 세션의 문항은 들어 있지 않다(`qaHistory`로 제외). 꼬리질문 생성 실패로 대신 내는 본질문에도 적용한다.
 
@@ -167,7 +168,7 @@ Core API와 같은 PostgreSQL을 쓴다. **스키마는 backend Flyway가 원본
 | `interview_sessions` | `status → FAILED` | `interview.completed` DLQ 적재 시 |
 | `processed_events` | `(event_id, 자기 consumer_group)` | 각 Consumer |
 
-Core API 소유(쓰지 않음): 세션 생성·`IN_PROGRESS → ANALYZING`·`IN_PROGRESS → NO_ANSWER`·`finished_at`, 문항 질문 행(`question_*`, `knowledge_idx`), 답변(`answer_text`, `answer_word_count`, `answer_time_sec`), `SKIPPED` 처리, 분석 타임아웃 `FAILED`, 탈퇴 회원의 세션 삭제(문답·리포트 포함)와 `withdrawn_users`.
+Core API 소유(쓰지 않음): 세션 생성·`IN_PROGRESS → ANALYZING`·`IN_PROGRESS → NO_ANSWER`·`finished_at`, 문항 질문 행(`question_*`, `knowledge_idx`, `ideal_answer_summary`), 답변(`answer_text`, `answer_word_count`, `answer_time_sec`), `SKIPPED` 처리, 분석 타임아웃 `FAILED`, 탈퇴 회원의 세션 삭제(문답·리포트 포함)와 `withdrawn_users`.
 
 ### `answer_intents`·`answer_emotions` JSON 형식 (3-3 문서 6-6, AIS-46)
 
@@ -209,6 +210,7 @@ AI Hub 라벨링 데이터의 `answer.intent`·`answer.emotion`과 같은 형식
 ```sql
 interview_sessions (idx, user_idx, occupation, experience, status, created_at, completed_at, finished_at)
 interview_qa_logs  (idx, session_idx, step, question_type, question_text, knowledge_idx,
+                    ideal_answer_summary,
                     answer_text, answer_word_count, answer_time_sec,
                     answer_emotions JSONB, answer_intents JSONB, answer_summary, ai_feedback,
                     score DECIMAL(5,2), analysis_status, ...)  -- UNIQUE(session_idx, step)

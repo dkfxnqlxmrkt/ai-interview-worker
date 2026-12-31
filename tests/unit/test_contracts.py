@@ -174,6 +174,7 @@ async def test_next_response_matches_contract(history, question_type, has_knowle
     data = response.json()
     assert data["questionType"] == question_type
     assert (data["knowledgeId"] is not None) is has_knowledge
+    assert (data["idealAnswerSummary"] is not None) is has_knowledge
     assert_contract(NEXT_RESPONSE, data)
 
 
@@ -346,6 +347,7 @@ def _set(path: tuple[str, ...], value):
         ("events/report.generated--failed", _set(("payload", "reportId"), 305)),
         ("events/report.generated--failed", _set(("eventId",), "not-a-uuid")),
         ("ai-worker/questions-first.response", _drop(("knowledgeId",))),
+        ("ai-worker/questions-first.response", _drop(("idealAnswerSummary",))),
         ("ai-worker/questions-next.response--follow-up", _set(("questionType",), "SUB")),
         ("ai-worker/error.response--invalid-input", _drop(("traceId",))),
     ],

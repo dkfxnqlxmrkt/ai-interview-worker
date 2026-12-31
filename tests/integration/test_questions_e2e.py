@@ -30,7 +30,7 @@ from tests.integration.conftest import (
 pytestmark = [pytest.mark.integration, pytest.mark.embedding]
 
 OCC, EXP = COMBO_E2E
-RESPONSE_KEYS = {"questionType", "questionText", "knowledgeId"}
+RESPONSE_KEYS = {"questionType", "questionText", "knowledgeId", "idealAnswerSummary"}
 FIRST_SCHEMA = "ai-worker/questions-first.response.schema.json"
 NEXT_SCHEMA = "ai-worker/questions-next.response.schema.json"
 ERROR_SCHEMA = "ai-worker/error.response.schema.json"
@@ -43,6 +43,11 @@ QUESTIONS = [
     "공동 연구에서 역할 분담은 어떻게 하셨나요?",
     "특허나 논문을 작성한 경험을 말씀해 주세요.",
 ]
+
+
+def _summary(question: str) -> str | None:
+    """마지막 질문만 요약이 NULL이다."""
+    return None if question == QUESTIONS[-1] else f"요약: {question}"
 
 
 @dataclass
@@ -59,7 +64,7 @@ async def e2e(postgres, embedder) -> AsyncIterator[E2E]:
     ids = insert_knowledge(
         postgres.conninfo,
         [
-            SeedRow(OCC, EXP, text, f"모범 답안 {i}", vector)
+            SeedRow(OCC, EXP, text, f"모범 답안 {i}", vector, answer_summary=_summary(text))
             for i, (text, vector) in enumerate(zip(QUESTIONS, vectors, strict=True))
         ],
     )
@@ -136,6 +141,7 @@ async def test_first_returns_seeded_main_question(e2e: E2E) -> None:
     assert data["questionType"] == "MAIN"
     assert data["questionText"] in e2e.knowledge
     assert data["knowledgeId"] == e2e.knowledge[data["questionText"]]
+    assert data["idealAnswerSummary"] == _summary(data["questionText"])
 
 
 async def test_first_returns_503_when_combo_has_no_knowledge(e2e: E2E) -> None:
@@ -159,6 +165,7 @@ async def test_next_after_main_returns_follow_up_with_main_knowledge_id(e2e: E2E
     assert set(data) == RESPONSE_KEYS
     assert data["questionType"] == "FOLLOW_UP"
     assert data["knowledgeId"] == e2e.knowledge[main_question]
+    assert data["idealAnswerSummary"] == _summary(main_question)
     assert isinstance(data["questionText"], str) and data["questionText"]
     assert data["questionText"] not in e2e.knowledge
     # 어댑터에는 근거 지식의 모범 답안이 실제 DB에서 조회돼 넘어갔다
@@ -213,6 +220,7 @@ async def test_next_follow_up_for_question_not_in_knowledge_has_null_id(e2e: E2E
     assert_contract(NEXT_SCHEMA, data)
     assert data["questionType"] == "FOLLOW_UP"
     assert "knowledgeId" in data and data["knowledgeId"] is None
+    assert data["idealAnswerSummary"] is None
 
 
 async def test_next_after_follow_up_returns_unused_main(e2e: E2E) -> None:
@@ -235,6 +243,7 @@ async def test_next_after_follow_up_returns_unused_main(e2e: E2E) -> None:
         assert data["questionType"] == "MAIN"
         assert data["questionText"] not in used
         assert data["knowledgeId"] == e2e.knowledge[data["questionText"]]
+        assert data["idealAnswerSummary"] == _summary(data["questionText"])
 
 
 async def test_next_with_empty_answer_returns_unused_main(e2e: E2E) -> None:
@@ -245,6 +254,7 @@ async def test_next_with_empty_answer_returns_unused_main(e2e: E2E) -> None:
     assert data["questionType"] == "MAIN"
     assert data["questionText"] != QUESTIONS[3]
     assert data["knowledgeId"] == e2e.knowledge[data["questionText"]]
+    assert data["idealAnswerSummary"] == _summary(data["questionText"])
 
 
 @pytest.mark.parametrize("error", [LLMTimeoutError("t"), LLMUnavailableError("u")])
@@ -258,6 +268,7 @@ async def test_next_llm_failure_falls_back_to_main_200(e2e: E2E, error: Exceptio
     assert data["questionType"] == "MAIN"
     assert data["questionText"] != QUESTIONS[4]
     assert data["knowledgeId"] == e2e.knowledge[data["questionText"]]
+    assert data["idealAnswerSummary"] == _summary(data["questionText"])
 
 
 async def _run_interview(e2e: E2E, previous: list[str], answer: str) -> list[str]:

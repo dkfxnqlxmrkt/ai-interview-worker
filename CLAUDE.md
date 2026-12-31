@@ -111,7 +111,7 @@ Dockerfile           # 멀티 스테이지(CPU torch, 임베딩 모델 포함, �
 
 ### 계약
 - 내부 API 요청·응답 필드 이름·타입을 바꾸지 않는다. Core API는 계약과 다른 응답을 `503`으로 처리한다. 계약 변경이 필요하면 코드보다 Confluence 3-2 문서와 backend를 먼저 맞춘다.
-- `/questions/next`: `qaHistory` 마지막이 `FOLLOW_UP`이면 반드시 `MAIN`. 꼬리질문의 `knowledgeId`는 직전 본질문의 값.
+- `/questions/next`: `qaHistory` 마지막이 `FOLLOW_UP`이면 반드시 `MAIN`. 꼬리질문의 `knowledgeId`·`idealAnswerSummary`는 직전 본질문의 값.
 - 동기 API는 15초 안에 응답한다(Core API 응답 타임아웃). LLM 호출에는 그보다 짧은 타임아웃을 건다.
 - LLM 출력은 Pydantic 모델로 검증한다. 파싱 실패는 명시적인 예외로 바꾸고, 점수는 0~100 범위로 검증한다.
 
