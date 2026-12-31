@@ -68,7 +68,8 @@ from app.db.interview_repository import (
 from app.llm.base import LLMAdapter
 from app.llm.ollama import DEFAULT_EVALUATION_TIMEOUT_SECONDS, DEFAULT_REPORT_TIMEOUT_SECONDS
 from app.llm.priority import SessionGate
-from app.scoring.answer_service import tag_counts, to_analysis_values
+from app.rag.base import KnowledgeRepository
+from app.scoring.answer_service import find_scoring_knowledge, tag_counts, to_analysis_values
 from app.scoring.policy import (
     AnalysisStatus,
     DeadLetterAction,
@@ -126,6 +127,7 @@ class ReportService:
     def __init__(
         self,
         repository: PgInterviewRepository,
+        knowledge: KnowledgeRepository,
         llm: LLMAdapter,
         *,
         consumer_group: str = DEFAULT_REPORT_CONSUMER_GROUP,
@@ -142,6 +144,7 @@ class ReportService:
         self._evaluation_timeout = evaluation_timeout_seconds
         self._report_timeout = report_timeout_seconds
         self._repo = repository
+        self._knowledge = knowledge
         self._llm = llm
         self._session_gate = session_gate
         self._group = consumer_group
@@ -323,7 +326,8 @@ class ReportService:
         if row is None:  # 세션 삭제(회원 탈퇴)
             return
         try:
-            request = build_evaluation_request(row)
+            knowledge = await find_scoring_knowledge(self._knowledge, row)
+            request = build_evaluation_request(row, knowledge)
             evaluation = await self._llm.evaluate_answer(request)
             values = to_analysis_values(evaluation, request)
             async with self._repo.transaction() as conn:

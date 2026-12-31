@@ -1,6 +1,7 @@
 """AIS-64: 여러 게이트 인스턴스(Pod)가 PostgreSQL로 조율하는지 확인한다.
 
-인스턴스마다 자기 연결 2개를 쓴다. 실제 시계를 쓰므로 대기 설정만 짧게 둔다.
+인스턴스마다 Worker DB에 자기 연결 2개를 쓴다. 세션 상태만 면접 DB(`pool`)에서 읽는다.
+실제 시계를 쓰므로 대기 설정만 짧게 둔다.
 """
 
 import asyncio
@@ -80,9 +81,9 @@ class Pod:
 
 
 @pytest_asyncio.fixture
-async def pods(pool, postgres):
+async def pods(pool, postgres, worker_db):
     """`await pods(n, seconds=...)`로 Pod n개를 띄운다."""
-    conninfo = build_gate_conninfo(postgres.settings())
+    conninfo = build_gate_conninfo(postgres.settings(**worker_db.as_worker_db()))
     async with AsyncExitStack() as stack:
 
         async def create(count, **kwargs):
@@ -104,7 +105,8 @@ def terminate_gate_connections(conninfo: str, pid: int | None = None) -> int:
     with psycopg.connect(conninfo, autocommit=True) as conn:
         return conn.execute(
             "SELECT count(pg_terminate_backend(pid)) FROM pg_stat_activity "
-            "WHERE application_name = %s AND (%s::int IS NULL OR pid = %s)",
+            "WHERE application_name = %s AND datname = current_database() "
+            "AND (%s::int IS NULL OR pid = %s)",
             (APPLICATION_NAME, pid, pid),
         ).fetchone()[0]
 
@@ -117,8 +119,8 @@ async def test_only_one_evaluation_runs_across_pods(pods):
     assert [p.llm.started for p in created] == [2, 2, 2]
 
 
-async def test_only_one_evaluation_runs_across_processes(postgres):
-    conninfo = build_gate_conninfo(postgres.settings())
+async def test_only_one_evaluation_runs_across_processes(postgres, worker_db):
+    conninfo = build_gate_conninfo(postgres.settings(**worker_db.as_worker_db()))
     config = json.dumps({"conninfo": conninfo, "calls": 2}).encode() + b"\n"
 
     async def run() -> list[list[float]]:
@@ -216,7 +218,7 @@ async def test_session_finished_while_waiting(pods, postgres):
         assert await waiting == SessionWaitResult.FINISHED
 
 
-async def test_lost_lock_connection_lets_other_pod_proceed(pods, postgres):
+async def test_lost_lock_connection_lets_other_pod_proceed(pods, worker_db):
     (a, b), _ = await pods(2, seconds=5.0)
     b.llm.seconds = 0.1
     scoring = asyncio.create_task(a.gate.evaluate_answer(EVALUATION))
@@ -226,7 +228,7 @@ async def test_lost_lock_connection_lets_other_pod_proceed(pods, postgres):
     assert b.llm.started == 0
 
     pid = a.coordinator._command.info.backend_pid
-    assert terminate_gate_connections(postgres.conninfo, pid) == 1
+    assert terminate_gate_connections(worker_db.conninfo, pid) == 1
     async with asyncio.timeout(3):
         await waiting
     assert not scoring.done()  # A의 채점은 끊기지 않고 이어진다
@@ -250,9 +252,9 @@ async def test_cancelled_waiter_does_not_leak_lock(pods):
         await b.gate.evaluate_answer(EVALUATION)
 
 
-async def test_follow_up_succeeds_when_coordination_connections_drop(pods, postgres, caplog):
+async def test_follow_up_succeeds_when_coordination_connections_drop(pods, worker_db, caplog):
     (a, b), _ = await pods(2, seconds=1.0)
-    assert terminate_gate_connections(postgres.conninfo) >= 4
+    assert terminate_gate_connections(worker_db.conninfo) >= 4
     started = time.monotonic()
     await b.gate.generate_follow_up(FOLLOW_UP)
     assert time.monotonic() - started < 0.2

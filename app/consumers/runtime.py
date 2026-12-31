@@ -38,6 +38,7 @@ from app.core.config import Settings
 from app.db.interview_repository import PgInterviewRepository
 from app.llm.base import LLMAdapter
 from app.llm.priority import SessionGate
+from app.rag.base import KnowledgeRepository
 from app.scoring.answer_service import AnswerScoringService
 from app.scoring.report_service import ReportService
 
@@ -189,6 +190,7 @@ async def _stop_producer(producer: KafkaProducerLike) -> None:
 def build_kafka_runtime(
     settings: Settings,
     pool: AsyncConnectionPool,
+    knowledge: KnowledgeRepository,
     llm: LLMAdapter,
     *,
     producer_factory: ProducerFactory | None = None,
@@ -196,17 +198,19 @@ def build_kafka_runtime(
     poll_timeout_ms: int = DEFAULT_POLL_TIMEOUT_MS,
     session_gate: SessionGate | None = None,
 ) -> KafkaRuntime:
-    """`session_gate`는 lifespan이 `llm`과 같은 `PriorityLLMAdapter`를 넘긴다.
+    """`pool`은 면접 DB, `knowledge`는 채점 때 모범 답안을 읽을 지식 저장소(Worker DB)다.
+    `session_gate`는 lifespan이 `llm`과 같은 `PriorityLLMAdapter`를 넘긴다.
     없으면 답변 채점도 세션 대기 없이 기존 delay 경로를 탄다."""
     repository = PgInterviewRepository(pool)
     answer_group = settings.kafka_answer_consumer_group
     report_group = settings.kafka_report_consumer_group
     return KafkaRuntime(
         answer_service=AnswerScoringService(
-            repository, llm, consumer_group=answer_group, session_gate=session_gate
+            repository, knowledge, llm, consumer_group=answer_group, session_gate=session_gate
         ),
         report_service=ReportService(
             repository,
+            knowledge,
             llm,
             consumer_group=report_group,
             pending_wait_seconds=settings.report_pending_wait_seconds,

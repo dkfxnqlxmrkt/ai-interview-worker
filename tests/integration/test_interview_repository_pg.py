@@ -11,6 +11,7 @@ from decimal import Decimal
 
 import psycopg
 import pytest
+from psycopg_pool import PoolTimeout
 
 from app.consumers.events import (
     AnswerSubmittedPayload,
@@ -18,6 +19,7 @@ from app.consumers.events import (
     InvalidEventError,
     ReportStatus,
 )
+from app.consumers.retry import is_retryable
 from app.core.enums import Experience, Occupation
 from app.db.interview_repository import (
     AnalysisValues,
@@ -29,6 +31,7 @@ from app.llm.base import (
     AnswerEvaluation,
     AnswerEvaluationRequest,
     CategoryScores,
+    IntentCategory,
     LLMTimeoutError,
     ReportRequest,
     ReportResult,
@@ -37,6 +40,7 @@ from app.scoring.answer_service import AnswerScoringService
 from app.scoring.policy import ReportNotReadyError
 from app.scoring.report_service import ReportService
 from app.scoring.results import Outcome
+from tests.fakes import FakeRepository
 from tests.integration.conftest import SeedRow, insert_knowledge, next_user_idx, unit_vector
 
 pytestmark = pytest.mark.integration
@@ -210,10 +214,13 @@ def repo(pool) -> PgInterviewRepository:
     return PgInterviewRepository(pool)
 
 
-def report_service(repo, llm, clock: FakeClock | None = None, wait: float = 6.0) -> ReportService:
+def report_service(
+    repo, llm, clock: FakeClock | None = None, wait: float = 6.0, knowledge=None
+) -> ReportService:
     clock = clock or FakeClock()
     return ReportService(
         repo,
+        knowledge or FakeRepository([]),
         llm,
         pending_wait_seconds=wait,
         pending_poll_seconds=2.0,
@@ -302,35 +309,16 @@ async def test_save_analysis_stores_answer_tags(repo, postgres):
     assert rows[qa[1]].answer_emotions == []
 
 
-async def test_get_qa_log_for_scoring_joins_knowledge_optionally(repo, postgres):
-    [kidx] = insert_knowledge(
-        postgres.conninfo,
-        [
-            SeedRow(
-                occupation=Occupation.SM,  # 다른 모듈 COMBO_*에 배정되지 않은 조합
-                experience=Experience.NEW,
-                question_text="채점 조인 확인용 질문",
-                ideal_answer="모범 답안",
-                intent_category="personality",
-                embedding=unit_vector(700),
-            )
-        ],
-    )
+async def test_get_qa_log_for_scoring_reads_knowledge_idx(repo, postgres):
     _, session_idx, qa = seed_session(
-        postgres.conninfo, ["PENDING", "PENDING", "PENDING"], knowledge_idx=[kidx, 10**12, None]
+        postgres.conninfo, ["PENDING"] * 3, knowledge_idx=[10**12, None, None]
     )
-    with_knowledge = await repo.get_qa_log_for_scoring(qa[0])
-    assert with_knowledge.ideal_answer == "모범 답안"
-    assert with_knowledge.intent_category == "personality"
-    assert with_knowledge.session_idx == session_idx
-    assert (with_knowledge.occupation, with_knowledge.experience) == ("ICT", "NEW")
-    assert with_knowledge.question_text == "DB 질문 1"
-    assert (await repo.get_qa_log_for_scoring(qa[1])).ideal_answer is None  # 없는 지식 idx
-    assert (await repo.get_qa_log_for_scoring(qa[2])).ideal_answer is None  # NULL
-    assert (await repo.get_qa_log_for_scoring(qa[2])).intent_category is None
+    row = await repo.get_qa_log_for_scoring(qa[0])
+    assert (row.session_idx, row.question_text) == (session_idx, "DB 질문 1")
+    assert (row.occupation, row.experience) == ("ICT", "NEW")
+    assert row.knowledge_idx == 10**12
+    assert (await repo.get_qa_log_for_scoring(qa[1])).knowledge_idx is None
     assert await repo.get_qa_log_for_scoring(10**12) is None
-    with psycopg.connect(postgres.conninfo, autocommit=True) as conn:
-        conn.execute("DELETE FROM interview_knowledge WHERE idx = %s", (kidx,))
 
     rows = await repo.list_session_qa_logs(session_idx)
     assert [row.step for row in rows] == [1, 2, 3]
@@ -425,7 +413,7 @@ async def test_insert_report_rejects_null_score_before_insert(repo, postgres):
 async def test_answer_scoring_saves_and_skips_duplicate(repo, postgres):
     user_idx, session_idx, [qa_idx] = seed_session(postgres.conninfo, ["PENDING"])
     llm = StubLLM(scores=[85.555])
-    service = AnswerScoringService(repo, llm)
+    service = AnswerScoringService(repo, FakeRepository([]), llm)
     event_id = uuid.uuid4()
 
     result = await service.process(event_id, answer_payload(session_idx, qa_idx, user_idx))
@@ -446,7 +434,7 @@ async def test_answer_scoring_skips_completed_and_skipped(repo, postgres):
     _, session_idx, qa = seed_session(postgres.conninfo, ["SKIPPED", "PENDING"])
     set_qa_completed(postgres.conninfo, qa[1], "70")
     llm = StubLLM()
-    service = AnswerScoringService(repo, llm)
+    service = AnswerScoringService(repo, FakeRepository([]), llm)
     for qa_idx in qa:
         event_id = uuid.uuid4()
         result = await service.process(event_id, answer_payload(session_idx, qa_idx))
@@ -458,7 +446,7 @@ async def test_answer_scoring_skips_completed_and_skipped(repo, postgres):
 
 async def test_answer_scoring_invalid_event(repo, postgres):
     _, session_idx, [qa_idx] = seed_session(postgres.conninfo, ["PENDING"])
-    service = AnswerScoringService(repo, StubLLM())
+    service = AnswerScoringService(repo, FakeRepository([]), StubLLM())
     with pytest.raises(InvalidEventError):
         await service.process(uuid.uuid4(), answer_payload(session_idx, 10**12))
     with pytest.raises(InvalidEventError):
@@ -470,7 +458,7 @@ async def test_answer_scoring_llm_error_then_retry_then_dead_letter(repo, postgr
     _, session_idx, [qa_idx] = seed_session(postgres.conninfo, ["PENDING"])
     llm = StubLLM()
     llm.evaluate_errors = [LLMTimeoutError("t1"), LLMTimeoutError("t2")]
-    service = AnswerScoringService(repo, llm)
+    service = AnswerScoringService(repo, FakeRepository([]), llm)
     event_id = uuid.uuid4()
     payload = answer_payload(session_idx, qa_idx)
 
@@ -498,12 +486,126 @@ async def test_answer_dead_letter_ignores_other_session(repo, postgres):
     """이벤트 sessionId와 문항의 세션이 다르면 DLQ 훅이 문항을 FAILED로 바꾸지 않는다."""
     _, session_idx, [qa_idx] = seed_session(postgres.conninfo, ["ANALYZING"])
     _, other_session, _ = seed_session(postgres.conninfo, [])
-    service = AnswerScoringService(repo, StubLLM())
+    service = AnswerScoringService(repo, FakeRepository([]), StubLLM())
 
     assert not await service.on_dead_letter(answer_payload(other_session, qa_idx))
     assert qa_state(postgres.conninfo, qa_idx)[0] == "ANALYZING"
     assert await service.on_dead_letter(answer_payload(session_idx, qa_idx))
     assert qa_state(postgres.conninfo, qa_idx)[0] == "FAILED"
+
+
+# --- 채점의 근거 지식 (Worker DB, AIS-105) -----------------------------------------
+
+
+class CountingKnowledge:
+    """실제 저장소를 감싸 조회 번호를 기록하고, `error`가 있으면 던진다."""
+
+    def __init__(self, inner=None, error: Exception | None = None) -> None:
+        self.inner = inner
+        self.error = error
+        self.calls: list[int] = []
+
+    async def find_by_idx(self, idx: int):
+        self.calls.append(idx)
+        if self.error is not None:
+            raise self.error
+        return await self.inner.find_by_idx(idx)
+
+
+@pytest.fixture
+def knowledge_idx(worker_db):
+    [idx] = insert_knowledge(
+        worker_db.conninfo,
+        [
+            SeedRow(
+                occupation=Occupation.SM,  # 다른 모듈 COMBO_*에 배정되지 않은 조합
+                experience=Experience.NEW,
+                question_text="채점 지식 확인용 질문",
+                ideal_answer="모범 답안",
+                intent_category="personality",
+                embedding=unit_vector(700),
+            )
+        ],
+    )
+    yield idx
+    with psycopg.connect(worker_db.conninfo, autocommit=True) as conn:
+        conn.execute("DELETE FROM interview_knowledge WHERE idx = %s", (idx,))
+
+
+@pytest.mark.parametrize("path", ["answer", "report"])
+async def test_scoring_reads_knowledge_from_worker_db(
+    repo, postgres, knowledge_repo, knowledge_idx, path
+):
+    """두 채점 경로 모두 번호가 있으면 읽고, 행이 없거나 NULL이면 모범 답안 없이 채점한다."""
+    user_idx, session_idx, qa = seed_session(
+        postgres.conninfo, ["PENDING"] * 3, knowledge_idx=[knowledge_idx, 10**12, None]
+    )
+    knowledge = CountingKnowledge(knowledge_repo)
+    llm = StubLLM()
+    if path == "answer":
+        service = AnswerScoringService(repo, knowledge, llm)
+        for qa_idx in qa:
+            await service.process(uuid.uuid4(), answer_payload(session_idx, qa_idx))
+    else:
+        service = report_service(repo, llm, wait=0, knowledge=knowledge)
+        await service.process(uuid.uuid4(), completed_payload(session_idx, user_idx, 3))
+    assert [(r.ideal_answer, r.intent_category) for r in llm.evaluate_calls] == [
+        ("모범 답안", IntentCategory.PERSONALITY),
+        (None, None),
+        (None, None),
+    ]
+    assert knowledge.calls == [knowledge_idx, 10**12]
+
+
+async def test_answer_scoring_propagates_worker_db_failure(repo, postgres):
+    """Worker DB 오류는 "지식 없음"이 아니다. 채점하지 않고 재시도로 보낸다."""
+    _, session_idx, [qa_idx] = seed_session(postgres.conninfo, ["PENDING"], knowledge_idx=[1])
+    llm = StubLLM()
+    service = AnswerScoringService(repo, CountingKnowledge(error=PoolTimeout("down")), llm)
+    event_id = uuid.uuid4()
+    with pytest.raises(PoolTimeout) as error:
+        await service.process(event_id, answer_payload(session_idx, qa_idx))
+    assert is_retryable(error.value)
+    assert llm.evaluate_calls == []
+    assert qa_state(postgres.conninfo, qa_idx)[0] == "PENDING"
+    assert processed(postgres.conninfo, event_id) == []
+
+
+async def test_report_direct_scoring_propagates_worker_db_failure(repo, postgres):
+    user_idx, session_idx, [qa_idx] = seed_session(
+        postgres.conninfo, ["PENDING"], knowledge_idx=[1]
+    )
+    llm = StubLLM()
+    service = report_service(
+        repo, llm, wait=0, knowledge=CountingKnowledge(error=PoolTimeout("down"))
+    )
+    event_id = uuid.uuid4()
+    with pytest.raises(PoolTimeout):
+        await service.process(event_id, completed_payload(session_idx, user_idx, 1))
+    assert llm.evaluate_calls == [] and llm.report_calls == []
+    assert qa_state(postgres.conninfo, qa_idx)[0] == "FAILED"  # 재시도에서 바로 다시 채점한다
+    assert processed(postgres.conninfo, event_id) == []
+
+
+async def test_report_recheck_does_not_read_knowledge_again(
+    repo, postgres, knowledge_repo, knowledge_idx
+):
+    """직접 채점 중 다른 쪽이 먼저 저장하면 상태만 다시 확인한다."""
+    user_idx, session_idx, [qa_idx] = seed_session(
+        postgres.conninfo, ["PENDING"], knowledge_idx=[knowledge_idx]
+    )
+    knowledge = CountingKnowledge(knowledge_repo)
+    llm = StubLLM()
+
+    async def saved_elsewhere():
+        set_qa_completed(postgres.conninfo, qa_idx, "90")
+
+    llm.on_evaluate = saved_elsewhere
+    result = await report_service(repo, llm, wait=0, knowledge=knowledge).process(
+        uuid.uuid4(), completed_payload(session_idx, user_idx, 1)
+    )
+    assert result.publication.total_score == 90.0
+    assert knowledge.calls == [knowledge_idx]
 
 
 # --- ReportService -----------------------------------------------------------
@@ -590,7 +692,7 @@ async def test_deleted_user_events_are_skipped(repo, postgres):
     llm = StubLLM()
     answer_event, report_event = uuid.uuid4(), uuid.uuid4()
 
-    answer = await AnswerScoringService(repo, llm).process(
+    answer = await AnswerScoringService(repo, FakeRepository([]), llm).process(
         answer_event, answer_payload(session_idx, qa_idx, user_idx)
     )
     report = await report_service(repo, llm).process(
@@ -612,7 +714,7 @@ async def test_user_deleted_during_answer_scoring_is_skipped(repo, postgres):
         delete_user_sessions(postgres.conninfo, user_idx)
 
     llm.on_evaluate = withdraw
-    result = await AnswerScoringService(repo, llm).process(
+    result = await AnswerScoringService(repo, FakeRepository([]), llm).process(
         uuid.uuid4(), answer_payload(session_idx, qa_idx, user_idx)
     )
     assert result.outcome == Outcome.SKIPPED
@@ -624,7 +726,7 @@ async def test_report_race_guard_waits_for_answer_consumer(repo, postgres):
     user_idx, session_idx, qa = seed_session(postgres.conninfo, ["COMPLETED", "PENDING"])
     set_qa_completed(postgres.conninfo, qa[0], "80")
     llm = StubLLM(scores=[60.0])
-    answer_service = AnswerScoringService(repo, llm)
+    answer_service = AnswerScoringService(repo, FakeRepository([]), llm)
     clock = FakeClock()
 
     async def answer_consumer_finishes():
@@ -709,7 +811,7 @@ async def test_report_not_created_when_taken_over_answer_marked_failed(repo, pos
     user_idx, session_idx, qa = seed_session(postgres.conninfo, ["COMPLETED", "PENDING"])
     set_qa_completed(postgres.conninfo, qa[0], "80")
     llm = StubLLM(scores=[50.0, 60.0])
-    answer_service = AnswerScoringService(repo, llm)
+    answer_service = AnswerScoringService(repo, FakeRepository([]), llm)
 
     async def answer_dead_letter_hook():
         assert qa_state(postgres.conninfo, qa[1])[0] == "ANALYZING"  # 리포트 워커가 인수했다
@@ -875,7 +977,7 @@ async def test_cancelled_direct_scoring_does_not_delay_redelivery(
 
     llm.on_evaluate = hang
     clock = FakeClock()
-    service = ReportService(repo, llm, clock=clock, sleep=clock.sleep)
+    service = ReportService(repo, FakeRepository([]), llm, clock=clock, sleep=clock.sleep)
     payload = InterviewCompletedPayload(
         session_id=session_idx,
         user_id=user_idx,

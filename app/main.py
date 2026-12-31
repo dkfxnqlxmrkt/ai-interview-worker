@@ -1,7 +1,8 @@
 """FastAPI 앱. `uvicorn app.main:app`.
 
 - 로깅은 create_app 시점에 설정한다(uvicorn이 자체 log_config를 먼저 적용하므로).
-- lifespan: DB 풀 → 임베딩 모델(로드·워밍업) → 저장소 → LLM Adapter(생성·우선순위 게이트·워밍업)
+- lifespan: DB 풀(면접 DB, `WORKER_DB_NAME`이 있으면 Worker DB도) →
+  임베딩 모델(로드·워밍업) → 저장소 → LLM Adapter(생성·우선순위 게이트·워밍업)
   → QuestionService. 게이트로 감싼 같은 LLM 인스턴스를 QuestionService와 Kafka 런타임이 공유한다.
   실제 LLM이면 게이트가 PostgreSQL 전용 연결 2개로 다른 Pod와 조율한다(app/llm/pg_coordination.py).
   같은 인스턴스를 세션 게이트(`app.state.session_gate`, Kafka 런타임 `session_gate`)로도 쓴다.
@@ -59,6 +60,12 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         stack.push_async_callback(pool.close)
         # 접속에 실패하면 기동을 중단한다(fail fast).
         await pool.open(wait=True, timeout=DB_OPEN_TIMEOUT_SECONDS)
+        # 지식 조회는 Worker DB. WORKER_DB_NAME이 없으면 면접 DB 풀을 함께 쓴다
+        worker_pool = pool
+        if settings.worker_db_name is not None:
+            worker_pool = create_pool(settings.for_worker_db())
+            stack.push_async_callback(worker_pool.close)
+            await worker_pool.open(wait=True, timeout=DB_OPEN_TIMEOUT_SECONDS)
         logger.info("lifespan db pool opened", extra={"elapsedMs": _elapsed_ms(started)})
 
         started = time.perf_counter()
@@ -71,7 +78,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
             extra={"model": settings.embedding_model_name, "elapsedMs": _elapsed_ms(started)},
         )
 
-        repository = PgKnowledgeRepository(pool)
+        repository = PgKnowledgeRepository(worker_pool)
 
         # 꼬리질문 우선 게이트. 같은 인스턴스를 질문 서비스와 Kafka 런타임에 함께 넘긴다
         # PostgreSQL로 다른 Pod의 게이트와 조율한다(연결은 백그라운드, 실패해도 기동한다)
@@ -91,7 +98,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         app.state.session_gate = llm
 
         if settings.kafka_consumers_enabled:
-            kafka_runtime = build_kafka_runtime(settings, pool, llm, session_gate=llm)
+            kafka_runtime = build_kafka_runtime(settings, pool, repository, llm, session_gate=llm)
             # ExitStack은 역순으로 닫으므로 LLM·풀보다 먼저 정지한다
             stack.push_async_callback(kafka_runtime.stop)
             await kafka_runtime.start()

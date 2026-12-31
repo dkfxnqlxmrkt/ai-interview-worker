@@ -22,6 +22,7 @@ from app.main import create_app
 from app.scoring.answer_service import AnswerScoringService
 from app.scoring.report_service import ReportService
 from app.scoring.results import Outcome
+from tests.fakes import FakeRepository
 from tests.unit.test_llm_priority import EVALUATION, FOLLOW_UP, REPORT, FakeTime, GatedLLM, settle
 
 SESSION = 1024
@@ -311,8 +312,6 @@ class ScoringRepo:
             analysis_status="PENDING",
             occupation="ICT",
             experience="NEW",
-            ideal_answer=None,
-            intent_category=None,
         )
 
     async def claim_for_analysis(self, qa_log_id):
@@ -352,7 +351,7 @@ def _answer_payload(step: int = STEP) -> AnswerSubmittedPayload:
 async def test_answer_service_waits_for_session_then_scores_without_delay():
     gate = RecordingGate()
     llm = PlainLLM()
-    service = AnswerScoringService(ScoringRepo(), llm, session_gate=gate)
+    service = AnswerScoringService(ScoringRepo(), FakeRepository([]), llm, session_gate=gate)
     result = await service.process(uuid.uuid4(), _answer_payload(step=3))
     assert result.score == Decimal("70.00")
     assert gate.calls == [
@@ -364,7 +363,9 @@ async def test_answer_service_waits_for_session_then_scores_without_delay():
 
 async def test_answer_service_without_gate_uses_plain_evaluate():
     llm = PlainLLM()
-    result = await AnswerScoringService(ScoringRepo(), llm).process(uuid.uuid4(), _answer_payload())
+    result = await AnswerScoringService(ScoringRepo(), FakeRepository([]), llm).process(
+        uuid.uuid4(), _answer_payload()
+    )
     assert result.outcome == Outcome.PROCESSED
     assert llm.calls == 1
 
@@ -374,7 +375,7 @@ async def test_answer_service_with_real_gate_end_to_end():
     time_ = FakeTime()
     inner = GatedLLM()
     adapter = make_gate(inner, time_, quiet=0)
-    service = AnswerScoringService(ScoringRepo(), adapter, session_gate=adapter)
+    service = AnswerScoringService(ScoringRepo(), FakeRepository([]), adapter, session_gate=adapter)
 
     task = asyncio.create_task(service.process(uuid.uuid4(), _answer_payload()))
     await settle()
@@ -399,7 +400,9 @@ class DuplicateReportRepo:
 
 async def test_report_service_notes_session_finished_and_does_not_wait():
     gate = RecordingGate()
-    service = ReportService(DuplicateReportRepo(), PlainLLM(), session_gate=gate)
+    service = ReportService(
+        DuplicateReportRepo(), FakeRepository([]), PlainLLM(), session_gate=gate
+    )
     payload = InterviewCompletedPayload(
         session_id=SESSION, user_id=1, occupation="ICT", experience="NEW", total_questions=1
     )

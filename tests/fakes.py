@@ -36,6 +36,7 @@ class FakeRepository:
         self.pick_calls: list[list[str]] = []
         self.search_calls: list[dict] = []
         self.find_calls: list[str] = []
+        self.idx_calls: list[int] = []
 
     def _filtered(self, occupation, experience, exclude=()):
         return [
@@ -67,6 +68,10 @@ class FakeRepository:
             if item.question_text == question_text:
                 return item
         return None
+
+    async def find_by_idx(self, idx):
+        self.idx_calls.append(idx)
+        return next((item for item in self.items if item.idx == idx), None)
 
 
 class FakeEmbedder:

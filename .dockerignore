@@ -4,5 +4,7 @@
 !pyproject.toml
 !constraints.txt
 !app/
+!alembic.ini
+!migrations/
 **/__pycache__
 **/*.py[cod]

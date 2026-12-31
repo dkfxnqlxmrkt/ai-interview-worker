@@ -112,4 +112,4 @@ CI의 "의존성 고정 확인" 단계는 설치 결과가 `constraints.txt`와 
 ## 보안
 
 - 비밀번호, API Key, Secret 등 민감 정보는 커밋하지 않고 환경변수로 주입한다.
-- DB 스키마는 `ai-interview-backend`의 Flyway 마이그레이션이 원본이다. 이 레포에서 DDL·마이그레이션을 만들지 않는다.
+- 면접 DB 스키마는 `ai-interview-backend`의 Flyway 마이그레이션이 원본이다. 이 레포의 마이그레이션은 AI Worker 전용 DB용 Alembic(`migrations/`)만 둔다.

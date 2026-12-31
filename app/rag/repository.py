@@ -1,6 +1,6 @@
 """interview_knowledge 읽기 전용 저장소 (psycopg3 async + raw SQL).
 
-- 모든 조회는 occupation·experience 필터를 건다.
+- 번호 조회(find_by_idx, 채점용) 외의 조회는 occupation·experience 필터를 건다.
 - embedding 컬럼은 조회하지 않는다(검색 정렬에만 쓴다).
 - 같은 직군·경력에 원문이 같은 행이 여러 개면 idx가 가장 작은 행을 정규 행으로 본다.
   본질문 선택(pick_random·search_similar)은 정규 행만 고르고, 역조회(find_by_question_text)도
@@ -55,6 +55,8 @@ WHERE {_FILTER} AND question_text = %(question_text)s
 ORDER BY idx
 LIMIT 1
 """
+
+FIND_BY_IDX_SQL = f"SELECT {_COLUMNS} FROM interview_knowledge WHERE idx = %(idx)s"
 
 
 def row_to_item(row: Mapping[str, Any]) -> KnowledgeItem:
@@ -137,3 +139,6 @@ class PgKnowledgeRepository:
         params = filter_params(occupation, experience)
         params["question_text"] = question_text
         return await self._fetch_one(FIND_BY_QUESTION_TEXT_SQL, params)
+
+    async def find_by_idx(self, idx: int) -> KnowledgeItem | None:
+        return await self._fetch_one(FIND_BY_IDX_SQL, {"idx": idx})

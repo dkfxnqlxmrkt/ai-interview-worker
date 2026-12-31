@@ -1,4 +1,5 @@
-"""PostgreSQL 비동기 커넥션 풀 (psycopg3). RAG 조회와 Consumer 쓰기가 함께 쓴다.
+"""PostgreSQL 비동기 커넥션 풀 (psycopg3). 면접 DB용 하나를 열고, `WORKER_DB_NAME`이 있으면
+Worker DB용을 하나 더 연다(`create_pool(settings.for_worker_db())`).
 
 - `create_pool`은 열지 않은 풀을 만든다. lifespan에서 `await pool.open()` / `await pool.close()`.
 - 새 커넥션마다 pgvector 타입을 등록한다(`vector` ↔ numpy 배열).

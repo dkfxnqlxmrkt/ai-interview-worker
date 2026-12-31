@@ -1,7 +1,8 @@
 """엔드투엔드: 실제 lifespan(DB 풀 → 실제 임베딩 모델 → PgKnowledgeRepository → LLM Adapter)으로
 띄운 앱에 `/ai/v1/questions/first`·`/next`를 보낸다. (AIS-21 DoD 1·2)
 
-- DB는 Testcontainers pgvector(backend Flyway 스키마), LLM은 `LLM_PROVIDER=fake`.
+- DB는 Testcontainers pgvector 하나에 면접 DB와 Worker DB(지식)를 나눠 둔다.
+- LLM은 `LLM_PROVIDER=fake`.
 - 설정은 환경변수로 주입하고 `get_settings.cache_clear()`로 다시 읽게 한다.
 - `asgi-lifespan`이 없으므로 `app.router.lifespan_context(app)`로 lifespan을 직접 실행한다.
 """
@@ -58,11 +59,11 @@ class E2E:
 
 
 @pytest_asyncio.fixture(scope="module", loop_scope="session")
-async def e2e(postgres, embedder) -> AsyncIterator[E2E]:
-    delete_knowledge(postgres.conninfo, [COMBO_E2E])
+async def e2e(postgres, worker_db, embedder) -> AsyncIterator[E2E]:
+    delete_knowledge(worker_db.conninfo, [COMBO_E2E])
     vectors = [await embedder.embed(text) for text in QUESTIONS]
     ids = insert_knowledge(
-        postgres.conninfo,
+        worker_db.conninfo,
         [
             SeedRow(OCC, EXP, text, f"모범 답안 {i}", vector, answer_summary=_summary(text))
             for i, (text, vector) in enumerate(zip(QUESTIONS, vectors, strict=True))
@@ -78,11 +79,8 @@ async def e2e(postgres, embedder) -> AsyncIterator[E2E]:
         return adapter
 
     with pytest.MonkeyPatch.context() as mp:
-        mp.setenv("DB_HOST", postgres.host)
-        mp.setenv("DB_PORT", str(postgres.port))
-        mp.setenv("DB_NAME", postgres.dbname)
-        mp.setenv("DB_USER", postgres.user)
-        mp.setenv("DB_PASSWORD", postgres.password)
+        for key, value in {**postgres.env(), **worker_db.env("WORKER_")}.items():
+            mp.setenv(key, value)
         mp.setenv("LLM_PROVIDER", "fake")
         # 실제 팩토리를 그대로 부르고 만든 어댑터만 붙잡는다 (fail_next 주입용)
         mp.setattr(app_main, "create_llm_adapter", spy_factory)
@@ -100,7 +98,7 @@ async def e2e(postgres, embedder) -> AsyncIterator[E2E]:
                 yield E2E(client, created[0], dict(zip(QUESTIONS, ids, strict=True)))
         finally:
             get_settings.cache_clear()
-            delete_knowledge(postgres.conninfo, [COMBO_E2E])
+            delete_knowledge(worker_db.conninfo, [COMBO_E2E])
 
 
 def _first_body(occupation=OCC, experience=EXP, previous: list[str] | None = None) -> dict:
@@ -173,14 +171,14 @@ async def test_next_after_main_returns_follow_up_with_main_knowledge_id(e2e: E2E
 
 
 async def test_follow_up_knowledge_id_matches_main_when_question_text_is_duplicated(
-    e2e: E2E, postgres, embedder
+    e2e: E2E, worker_db, embedder
 ) -> None:
     """AIS-40: 같은 직군·경력에 원문이 같은 행이 2개여도, /first로 나온 본질문의 knowledgeId가
     정규(작은 idx) 행이고 그 본질문에 대한 꼬리질문 knowledgeId와 같다."""
     text = "[AIS-40] 중복 원문: 연구 윤리 문제를 겪었을 때 어떻게 판단하셨나요?"
     vector = await embedder.embed(text)
     canonical, duplicate = insert_knowledge(
-        postgres.conninfo,
+        worker_db.conninfo,
         [
             SeedRow(OCC, EXP, text, "정규 모범 답안", vector),
             SeedRow(OCC, EXP, text, "중복", vector),
@@ -204,7 +202,7 @@ async def test_follow_up_knowledge_id_matches_main_when_question_text_is_duplica
         assert follow_up["questionType"] == "FOLLOW_UP"
         assert follow_up["knowledgeId"] == canonical
     finally:
-        with psycopg.connect(postgres.conninfo, autocommit=True) as conn:
+        with psycopg.connect(worker_db.conninfo, autocommit=True) as conn:
             conn.execute(
                 "DELETE FROM interview_knowledge WHERE idx = ANY(%s)", ([canonical, duplicate],)
             )

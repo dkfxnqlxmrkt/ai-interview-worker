@@ -1,18 +1,25 @@
 """통합 테스트 공용 fixture.
 
-- 세션 범위로 `pgvector/pgvector:pg17` 컨테이너 1개를 띄우고 backend Flyway SQL
-  (`../ai-interview-backend/src/main/resources/db/migration/V*.sql`)을 버전 번호 순으로 적용한다.
-  이 레포에서 스키마를 따로 정의하지 않는다.
+- 세션 범위로 `pgvector/pgvector:pg17` 컨테이너 1개를 띄우고 배포와 같이 DB를 둘로 나눈다(AIS-105).
+  - 면접 DB(`postgres`, `pool`): backend Flyway SQL(`../ai-interview-backend/.../V*.sql`)을 버전
+    번호 순으로 적용한다. 옛 `interview_knowledge`는 비워 둔다. 지식 조회가 옛 테이블을
+    읽으면 테스트가 실패한다.
+  - Worker DB(`worker_db`, `worker_pool`, `knowledge_repo`): 관리자 권한이 없는 계정으로 이 레포의
+    Alembic을 실행해 만든다. 지식 시드(`insert_knowledge`)는 여기에만 넣는다.
 - 컨테이너는 이 테스트 세션 전용이다. 그래도 모듈마다 직군·경력 조합을 나눠 써서 서로의
   데이터에 의존하지 않게 한다. (조합 배정은 아래 COMBO_* 상수)
 - Docker나 backend 레포가 없으면 사유를 남기고 건너뛴다.
 """
 
 import itertools
+import os
 import re
-from collections.abc import AsyncIterator, Iterator, Sequence
-from dataclasses import dataclass
+import subprocess
+import sys
+from collections.abc import AsyncIterator, Callable, Iterator, Sequence
+from dataclasses import dataclass, replace
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 import psycopg
@@ -23,11 +30,14 @@ from psycopg_pool import AsyncConnectionPool
 from app.core.config import Settings
 from app.core.enums import Experience, Occupation
 from app.db.pool import create_pool
+from app.rag.repository import PgKnowledgeRepository
 
 POSTGRES_IMAGE = "pgvector/pgvector:pg17"
 DB_NAME = "ai_interview_test"
 DB_USER = "worker_test"
 DB_PASSWORD = "worker_test_pw"
+WORKER_ROLE = "ai_interview_worker"
+WORKER_PASSWORD = "worker_only_pw"
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 MIGRATION_DIR = (
@@ -99,13 +109,56 @@ class DbInfo:
             **overrides,
         )
 
+    def env(self, prefix: str = "") -> dict[str, str]:
+        """`DB_*`(접두어를 주면 `WORKER_DB_*`) 환경변수."""
+        return {
+            f"{prefix}DB_HOST": self.host,
+            f"{prefix}DB_PORT": str(self.port),
+            f"{prefix}DB_NAME": self.dbname,
+            f"{prefix}DB_USER": self.user,
+            f"{prefix}DB_PASSWORD": self.password,
+        }
+
+    def as_worker_db(self) -> dict[str, Any]:
+        """면접 DB의 `settings(...)`에 넘길 `worker_db_*` 값."""
+        return {key.lower(): value for key, value in self.env("WORKER_").items()}
+
+
+def apply_flyway(conninfo: str) -> None:
+    with psycopg.connect(conninfo, autocommit=True) as conn:
+        for path in migration_files():
+            # 파라미터 없는 execute는 simple query 프로토콜이라 여러 문장을 한 번에 실행한다.
+            conn.execute(path.read_text(encoding="utf-8"))
+
+
+def start_alembic(cwd: Path, env: dict[str, str], *args: str) -> subprocess.Popen[str]:
+    """배포와 같은 CLI를 별도 프로세스로 띄운다.
+
+    `cwd`는 빈 폴더여야 한다. 레포 루트에서 돌리면 개발자 PC의 env 파일을 읽어 실제 DB에
+    붙을 수 있다.
+    """
+    base = {k: v for k, v in os.environ.items() if not k.startswith(("DB_", "WORKER_DB_"))}
+    return subprocess.Popen(
+        [sys.executable, "-m", "alembic", "-c", str(REPO_ROOT / "alembic.ini"), *args],
+        cwd=cwd,
+        env={**base, "DB_PASSWORD": "unused", **env},
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+    )
+
+
+def run_alembic(cwd: Path, env: dict[str, str], *args: str) -> tuple[int, str]:
+    process = start_alembic(cwd, env, *args)
+    output, _ = process.communicate(timeout=60)
+    return process.returncode, output
+
 
 @pytest.fixture(scope="session")
-def postgres() -> Iterator[DbInfo]:
+def postgres_container() -> Iterator[Any]:
     if not MIGRATION_DIR.is_dir():
         pytest.skip(f"backend Flyway 마이그레이션 디렉터리가 없다: {MIGRATION_DIR}")
-    files = migration_files()
-    if not files:
+    if not migration_files():
         pytest.skip(f"V*.sql 마이그레이션이 없다: {MIGRATION_DIR}")
     reason = _docker_unavailable_reason()
     if reason:
@@ -120,18 +173,49 @@ def postgres() -> Iterator[DbInfo]:
         POSTGRES_IMAGE, username=DB_USER, password=DB_PASSWORD, dbname=DB_NAME
     )
     with container:
-        info = DbInfo(
-            host=container.get_container_host_ip(),
-            port=int(container.get_exposed_port(5432)),
-            dbname=DB_NAME,
-            user=DB_USER,
-            password=DB_PASSWORD,
-        )
-        with psycopg.connect(info.conninfo, autocommit=True) as conn:
-            for path in files:
-                # 파라미터 없는 execute는 simple query 프로토콜이라 여러 문장을 한 번에 실행한다.
-                conn.execute(path.read_text(encoding="utf-8"))
-        yield info
+        yield container
+
+
+@pytest.fixture(scope="session")
+def postgres(postgres_container) -> DbInfo:
+    """면접 DB. 계정은 컨테이너의 관리자다."""
+    info = DbInfo(
+        host=postgres_container.get_container_host_ip(),
+        port=int(postgres_container.get_exposed_port(5432)),
+        dbname=DB_NAME,
+        user=DB_USER,
+        password=DB_PASSWORD,
+    )
+    apply_flyway(info.conninfo)
+    return info
+
+
+@pytest.fixture(scope="session")
+def create_worker_db(postgres: DbInfo) -> Callable[[str], DbInfo]:
+    """infra·gitops의 관리자 작업처럼 일반 계정 소유의 빈 DB와 vector 확장을 만든다."""
+    with psycopg.connect(postgres.conninfo, autocommit=True) as conn:
+        conn.execute(f"CREATE ROLE {WORKER_ROLE} LOGIN PASSWORD '{WORKER_PASSWORD}'")
+
+    def create(name: str) -> DbInfo:
+        with psycopg.connect(postgres.conninfo, autocommit=True) as conn:
+            conn.execute(f"CREATE DATABASE {name} OWNER {WORKER_ROLE}")
+            conn.execute(f"REVOKE CONNECT, TEMPORARY ON DATABASE {name} FROM PUBLIC")
+        with psycopg.connect(replace(postgres, dbname=name).conninfo, autocommit=True) as conn:
+            conn.execute("CREATE EXTENSION vector")
+        return replace(postgres, dbname=name, user=WORKER_ROLE, password=WORKER_PASSWORD)
+
+    return create
+
+
+@pytest.fixture(scope="session")
+def worker_db(create_worker_db, tmp_path_factory) -> DbInfo:
+    """AI Worker 전용 DB. 스키마는 이 레포의 Alembic이 만든다."""
+    info = create_worker_db("ai_interview_worker_test")
+    code, output = run_alembic(
+        tmp_path_factory.mktemp("alembic"), info.env("WORKER_"), "upgrade", "head"
+    )
+    assert code == 0, output
+    return info
 
 
 @pytest_asyncio.fixture(scope="session", loop_scope="session")
@@ -153,13 +237,29 @@ async def kafka_bootstrap() -> AsyncIterator[str]:
 
 @pytest_asyncio.fixture(scope="session", loop_scope="session")
 async def pool(postgres: DbInfo) -> AsyncIterator[AsyncConnectionPool]:
-    """앱과 같은 `create_pool`(configure에서 pgvector 등록)로 만든 풀."""
+    """면접 DB 풀. 앱과 같은 `create_pool`(configure에서 pgvector 등록)로 만든다."""
     pool = create_pool(postgres.settings())
     await pool.open(wait=True, timeout=10)
     try:
         yield pool
     finally:
         await pool.close()
+
+
+@pytest_asyncio.fixture(scope="session", loop_scope="session")
+async def worker_pool(postgres: DbInfo, worker_db: DbInfo) -> AsyncIterator[AsyncConnectionPool]:
+    """Worker DB 풀. 앱처럼 설정 하나(`DB_*` + `WORKER_DB_*`)에서 만든다."""
+    pool = create_pool(postgres.settings(**worker_db.as_worker_db()).for_worker_db())
+    await pool.open(wait=True, timeout=10)
+    try:
+        yield pool
+    finally:
+        await pool.close()
+
+
+@pytest.fixture(scope="session")
+def knowledge_repo(worker_pool: AsyncConnectionPool) -> PgKnowledgeRepository:
+    return PgKnowledgeRepository(worker_pool)
 
 
 def unit_vector(index: int, dim: int = 768) -> np.ndarray:
@@ -180,7 +280,7 @@ class SeedRow:
 
 
 def insert_knowledge(conninfo: str, rows: Sequence[SeedRow]) -> list[int]:
-    """interview_knowledge에 행을 넣고 idx 목록을 입력 순서대로 돌려준다.
+    """Worker DB의 interview_knowledge에 행을 넣고 idx 목록을 입력 순서대로 돌려준다.
 
     시드는 앱 코드(풀 configure)와 독립적으로, 벡터를 pgvector 텍스트 표현으로 넣는다.
     """

@@ -23,6 +23,7 @@ from app.db.interview_repository import (
 )
 from app.scoring.report_service import ReportService, completed_publication
 from app.scoring.results import Outcome
+from tests.fakes import FakeRepository
 
 CATEGORY_SCORES = {"expertise": 81.5, "logic": 70.0, "communication": 90.0, "attitude": 88.0}
 
@@ -160,7 +161,7 @@ def payload() -> InterviewCompletedPayload:
 )
 async def test_process_does_not_publish_completed_for_null_score_report(status, processed):
     repo = NullScoreReportRepo(status, processed=processed)
-    service = ReportService(repo, NoLLM())
+    service = ReportService(repo, FakeRepository([]), NoLLM())
     with pytest.raises(IncompleteReportError):
         await service.process(uuid.uuid4(), payload())
     assert repo.transactions == 0  # processed_events·세션 전환을 커밋하지 않는다
@@ -169,7 +170,7 @@ async def test_process_does_not_publish_completed_for_null_score_report(status, 
 
 async def test_dead_letter_publishes_failed_for_analyzing_session():
     repo = NullScoreReportRepo("ANALYZING")
-    pub = await ReportService(repo, NoLLM()).on_dead_letter(payload())
+    pub = await ReportService(repo, FakeRepository([]), NoLLM()).on_dead_letter(payload())
     assert pub.status == ReportStatus.FAILED
     assert (pub.report_id, pub.total_score) == (None, None)
     assert repo.status == "FAILED"
@@ -178,13 +179,13 @@ async def test_dead_letter_publishes_failed_for_analyzing_session():
 async def test_dead_letter_skips_completed_session_with_null_score_report():
     """COMPLETED + 점수 없는 리포트: 리포트 없는 COMPLETED와 같이 발행하지 않는다."""
     repo = NullScoreReportRepo("COMPLETED")
-    assert await ReportService(repo, NoLLM()).on_dead_letter(payload()) is None
+    assert await ReportService(repo, FakeRepository([]), NoLLM()).on_dead_letter(payload()) is None
     assert repo.status == "COMPLETED"
 
 
 async def test_already_processed_non_completed_session_is_duplicate():
     """이미 처리한 이벤트 + COMPLETED가 아닌 세션: 리포트를 읽지 않고 DUPLICATE (가드 영향 없음)."""
     repo = NullScoreReportRepo("FAILED", processed=True)
-    result = await ReportService(repo, NoLLM()).process(uuid.uuid4(), payload())
+    result = await ReportService(repo, FakeRepository([]), NoLLM()).process(uuid.uuid4(), payload())
     assert result.outcome == Outcome.DUPLICATE
     assert result.publication is None

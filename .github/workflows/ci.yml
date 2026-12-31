@@ -37,7 +37,7 @@ jobs:
         with:
           path: ai-interview-worker
 
-      # 통합 테스트 스키마는 backend Flyway SQL(../ai-interview-backend/.../V*.sql)로 만든다.
+      # 통합 테스트의 면접 DB는 backend Flyway SQL(../ai-interview-backend/.../V*.sql)로 만든다.
       # 계약 테스트(AIS-31)는 backend 계약 폴더(JSON Schema·예시)로 검증한다
       - name: backend 체크아웃 (Flyway 마이그레이션, 계약)
         uses: actions/checkout@v4

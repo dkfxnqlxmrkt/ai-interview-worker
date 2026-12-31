@@ -29,7 +29,7 @@ class Embedder(Protocol):
 
 
 class KnowledgeRepository(Protocol):
-    """interview_knowledge 읽기 전용 저장소. 모든 조회는 직군·경력으로 필터링한다."""
+    """interview_knowledge 읽기 전용 저장소. `find_by_idx` 외의 조회는 직군·경력으로 필터링한다."""
 
     async def pick_random(
         self,
@@ -61,4 +61,8 @@ class KnowledgeRepository(Protocol):
         experience: Experience,
     ) -> KnowledgeItem | None:
         """질문 원문이 정확히 같은 정규 행(가장 작은 idx). 꼬리질문 knowledgeId 역조회에 쓴다."""
+        ...
+
+    async def find_by_idx(self, idx: int) -> KnowledgeItem | None:
+        """문항의 knowledge_idx로 한 행(채점용). 없으면 None, 접속 실패는 예외 그대로 던진다."""
         ...

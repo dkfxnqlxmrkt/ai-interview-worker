@@ -35,6 +35,7 @@ from app.llm.priority import DEFAULT_MAX_PREEMPTIONS, PriorityLLMAdapter
 from app.scoring.answer_service import AnswerScoringService
 from app.scoring.report_service import ReportService
 from app.scoring.results import Outcome
+from tests.fakes import FakeRepository
 from tests.unit.test_consumers_flow import (
     FakeClock,
     FakeProducer,
@@ -358,7 +359,7 @@ async def test_answer_service_preempted_scoring_is_saved_without_retry():
         sleep=time_.sleep,
     )
     repo = ScoringRepo()
-    service = AnswerScoringService(repo, adapter, session_gate=adapter)
+    service = AnswerScoringService(repo, FakeRepository([]), adapter, session_gate=adapter)
 
     adapter.note_question_served(SESSION, STEP + 1)  # 다음 질문 응답이 이미 끝남
     task = asyncio.create_task(service.process(uuid.uuid4(), _answer_payload()))
@@ -689,6 +690,7 @@ async def test_report_service_binds_reserved_seconds_per_call():
     llm = ReservationRecordingLLM()
     service = ReportService(
         DirectScoringRepo(3),
+        FakeRepository([]),
         llm,
         pending_wait_seconds=0,
         evaluation_timeout_seconds=50,
@@ -713,7 +715,9 @@ async def test_report_service_binds_reserved_seconds_per_call():
 
 def test_build_kafka_runtime_passes_llm_timeouts_to_report_service():
     settings = Settings(llm_evaluation_timeout_seconds=45, llm_report_timeout_seconds=90)
-    runtime = build_kafka_runtime(settings, pool=None, llm=FakeLLMAdapter())
+    runtime = build_kafka_runtime(
+        settings, pool=None, knowledge=FakeRepository([]), llm=FakeLLMAdapter()
+    )
     report_service = runtime._report_service
     assert report_service._evaluation_timeout == 45
     assert report_service._report_timeout == 90
@@ -746,6 +750,6 @@ async def test_no_reservation_paths_keep_previous_preemption_behavior():
 async def test_answer_service_scoring_has_no_reservation():
     """answer_service는 예약을 바인딩하지 않는다(호출 1건)."""
     llm = ReservationRecordingLLM()
-    service = AnswerScoringService(ScoringRepo(), llm)
+    service = AnswerScoringService(ScoringRepo(), FakeRepository([]), llm)
     await service.process(uuid.uuid4(), _answer_payload())
     assert llm.reserved == [("evaluate", 0.0, 0)]

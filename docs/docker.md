@@ -8,10 +8,10 @@
 | --- | --- |
 | `builder` | `python:3.13-slim`, `/opt/venv`에 CPU 전용 torch(`download.pytorch.org/whl/cpu`) → `pyproject.toml` 런타임 의존성 설치. 버전은 `constraints.txt`로 고정하고, 거기 없는 패키지가 설치되면 빌드가 실패한다 |
 | `model` | 임베딩 모델 `jhgan/ko-sroberta-multitask`를 `HF_HOME=/opt/hf`에 받고, 오프라인 로드(768차원)를 확인 |
-| `runtime` | venv·모델 캐시·`app/`만 복사. 비루트 `app`(uid 10001)으로 `uvicorn app.main:app --host 0.0.0.0 --port 8000` |
+| `runtime` | venv·모델 캐시·`app/`·마이그레이션(`alembic.ini`, `migrations/`)만 복사. 비루트 `app`(uid 10001)으로 `uvicorn app.main:app --host 0.0.0.0 --port 8000` |
 
 - 런타임은 `HF_HUB_OFFLINE=1`·`TRANSFORMERS_OFFLINE=1`이다. 기동할 때 HuggingFace Hub에 요청하지 않는다. (로그의 `Could not reach the Hub ... offline mode is enabled` WARNING은 오프라인 모드 안내이며 요청은 나가지 않는다)
-- `.dockerignore`는 허용 목록(`pyproject.toml`, `constraints.txt`, `app/`)이다. `.env*`·`.venv`·`tests/`·`.git` 등은 빌드 컨텍스트에 들어가지 않는다.
+- `.dockerignore`는 허용 목록(`pyproject.toml`, `constraints.txt`, `app/`, `alembic.ini`, `migrations/`)이다. `.env*`·`.venv`·`tests/`·`.git` 등은 빌드 컨텍스트에 들어가지 않는다.
 - Ollama는 이미지에 없다. `OLLAMA_BASE_URL`로 외부 Ollama에 연결한다.
 - `HEALTHCHECK`는 `GET /health`를 부른다(k8s는 이를 쓰지 않으므로 매니페스트에 probe를 따로 둔다).
 - 모델을 바꾸려면 `--build-arg EMBEDDING_MODEL_NAME=...`과 실행 시 `EMBEDDING_MODEL_NAME`을 같이 바꾼다(지식 베이스 적재 모델과 같아야 한다).
@@ -47,8 +47,25 @@ docker build -t ai-interview-worker:local .
 | --- | --- |
 | `DB_PASSWORD` | 필수 |
 | `DB_HOST` `DB_PORT` `DB_NAME` `DB_USER` | 기본값이 `localhost`라 컨테이너에서는 DB 주소를 넣어야 한다(infra compose 네트워크에서는 `postgres`) |
+| `WORKER_DB_NAME` `WORKER_DB_USER` `WORKER_DB_PASSWORD` | Worker 전용 DB. `WORKER_DB_NAME`이 없으면 `DB_*`만 쓴다. 주소는 `DB_HOST`·`DB_PORT`를 함께 쓰므로 다를 때만 `WORKER_DB_HOST`·`WORKER_DB_PORT`를 넣는다 |
 | `KAFKA_BOOTSTRAP_SERVERS` | 브로커 주소(infra compose 네트워크에서는 `kafka:29092`). Kafka 없이 질문 API만 띄우려면 `KAFKA_CONSUMERS_ENABLED=false` |
 | `LLM_PROVIDER` `OLLAMA_BASE_URL` `LLM_MODEL` | Ollama 주소. Ollama 없이 띄우려면 `LLM_PROVIDER=fake` |
+
+### Worker 전용 DB 마이그레이션
+
+같은 이미지로 앱보다 먼저 실행한다. DB·계정·`vector` 확장은 관리자 작업이 미리 만든다(일반 계정은 확장을 만들 수 없다. 확장이 없으면 실패하고 아무것도 남기지 않는다).
+
+```bash
+alembic upgrade head             # 적용. 이미 최신이면 할 일 없이 0으로 끝난다
+alembic current --check-heads    # 이 이미지의 최신 버전까지 적용됐으면 0, 아니면 0이 아닌 값
+```
+
+- 필요한 환경변수는 앱과 같다. `WORKER_DB_NAME`이 없으면 거부한다. 쓰지 않더라도 `DB_PASSWORD`는 있어야 한다(앱과 같은 설정을 읽는다).
+- 여러 곳에서 동시에 실행해도 안전하다. advisory lock으로 한 곳만 적용하고 나머지는 기다렸다가 할 일 없이 끝난다. `current`도 진행 중인 적용이 끝날 때까지 기다린다.
+- 비루트·읽기 전용 파일시스템에서 돈다. 메모리는 최대 약 73MiB(torch·임베딩 모델을 불러오지 않는다), DB 연결은 1개다.
+- 전환 순서: 마이그레이션 → 지식 데이터 복사(번호·시퀀스 값 그대로) → 앱에 `WORKER_DB_NAME` 설정. 복사 전에 켜면 지식이 비어 질문 API가 503이 된다. 되돌릴 때는 `WORKER_DB_NAME`만 뺀다.
+- 켜거나 빼는 롤링 배포 중에는 옛 Pod와 새 Pod가 서로 다른 DB에서 조율하므로 채점이 잠시 겹칠 수 있다. 배포가 끝나면 풀린다.
+- 이미지를 예전 버전으로 되돌리면 그 이미지에 없는 버전이 DB에 있을 수 있다. 이때는 `current --check-heads`와 `upgrade head`가 실패한다. 첫 버전(`0001`)만 있는 지금은 생기지 않는다.
 
 infra Kafka에는 리스너가 둘 있다: 호스트용 `localhost:9092`, compose 네트워크 컨테이너용 `kafka:29092`(AIS-55). 컨테이너로 띄운 worker는 `kafka:29092`를 쓴다.
 

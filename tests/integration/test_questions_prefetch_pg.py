@@ -19,7 +19,8 @@ async def _hold_connection(pool, started: asyncio.Event) -> None:
         await conn.execute("SELECT pg_sleep(10)")
 
 
-async def test_cancel_during_query_returns_connection_to_pool(pool, caplog):
+async def test_cancel_during_query_returns_connection_to_pool(worker_pool, caplog):
+    pool = worker_pool  # 후보 조회가 쓰는 풀
     caplog.set_level(logging.WARNING, logger="psycopg")
     max_size = pool.max_size
     for _ in range(max_size + 2):  # 풀 크기보다 많이 취소해도 고갈되지 않는다

@@ -27,6 +27,7 @@ from app.llm.base import (
 from app.llm.fake import FakeLLMAdapter
 from app.scoring.answer_service import AnswerScoringService
 from app.scoring.results import Outcome
+from tests.fakes import FakeRepository
 from tests.integration.test_interview_repository_pg import (
     FakeClock,
     answer_payload,
@@ -101,7 +102,7 @@ def tagged_evaluation() -> AnswerEvaluation:
 
 async def test_answer_submitted_stores_tags_in_contract_format(repo, postgres):
     user_idx, session_idx, [qa_idx] = seed_session(postgres.conninfo, ["PENDING"], answers=[ANSWER])
-    result = await AnswerScoringService(repo, FakeLLMAdapter()).process(
+    result = await AnswerScoringService(repo, FakeRepository([]), FakeLLMAdapter()).process(
         uuid.uuid4(), answer_payload(session_idx, qa_idx, user_idx)
     )
     assert result.outcome == Outcome.PROCESSED
@@ -113,7 +114,7 @@ async def test_answer_submitted_stores_tags_in_contract_format(repo, postgres):
 
 async def test_answer_submitted_maps_numbers_and_drops_out_of_range(repo, postgres):
     user_idx, session_idx, [qa_idx] = seed_session(postgres.conninfo, ["PENDING"], answers=[ANSWER])
-    await AnswerScoringService(repo, TaggingLLM(tagged_evaluation())).process(
+    await AnswerScoringService(repo, FakeRepository([]), TaggingLLM(tagged_evaluation())).process(
         uuid.uuid4(), answer_payload(session_idx, qa_idx, user_idx)
     )
     intents, emotions = tags_of(postgres.conninfo, qa_idx)
@@ -124,7 +125,7 @@ async def test_answer_submitted_maps_numbers_and_drops_out_of_range(repo, postgr
 async def test_answer_without_tags_stores_empty_array_not_null(repo, postgres):
     user_idx, session_idx, [qa_idx] = seed_session(postgres.conninfo, ["PENDING"], answers=[ANSWER])
     evaluation = AnswerEvaluation(score=60, feedback="피드백", summary="요약")
-    await AnswerScoringService(repo, TaggingLLM(evaluation)).process(
+    await AnswerScoringService(repo, FakeRepository([]), TaggingLLM(evaluation)).process(
         uuid.uuid4(), answer_payload(session_idx, qa_idx, user_idx)
     )
     # JSONB를 텍스트로 읽어 SQL NULL과 JSON null, []를 구분한다
@@ -141,7 +142,7 @@ async def test_answer_without_tags_stores_empty_array_not_null(repo, postgres):
 async def test_no_answer_stores_empty_tag_arrays(repo, postgres, answer):
     user_idx, session_idx, [qa_idx] = seed_session(postgres.conninfo, ["PENDING"], answers=[answer])
     # 무응답에 LLM이 태그를 지어내도 저장하지 않는다
-    await AnswerScoringService(repo, TaggingLLM(tagged_evaluation())).process(
+    await AnswerScoringService(repo, FakeRepository([]), TaggingLLM(tagged_evaluation())).process(
         uuid.uuid4(), answer_payload(session_idx, qa_idx, user_idx)
     )
     assert tags_of(postgres.conninfo, qa_idx) == ([], [])
@@ -150,7 +151,7 @@ async def test_no_answer_stores_empty_tag_arrays(repo, postgres, answer):
 
 async def test_fake_llm_no_answer_stores_empty_arrays(repo, postgres):
     user_idx, session_idx, [qa_idx] = seed_session(postgres.conninfo, ["PENDING"], answers=[""])
-    await AnswerScoringService(repo, FakeLLMAdapter()).process(
+    await AnswerScoringService(repo, FakeRepository([]), FakeLLMAdapter()).process(
         uuid.uuid4(), answer_payload(session_idx, qa_idx, user_idx)
     )
     assert tags_of(postgres.conninfo, qa_idx) == ([], [])
@@ -175,7 +176,7 @@ async def test_garbage_tag_output_still_saves_score_and_feedback(repo, postgres)
         AnswerEvaluation,
     )
     user_idx, session_idx, [qa_idx] = seed_session(postgres.conninfo, ["PENDING"], answers=[ANSWER])
-    await AnswerScoringService(repo, TaggingLLM(evaluation)).process(
+    await AnswerScoringService(repo, FakeRepository([]), TaggingLLM(evaluation)).process(
         uuid.uuid4(), answer_payload(session_idx, qa_idx, user_idx)
     )
     assert qa_state(postgres.conninfo, qa_idx) == (
@@ -198,7 +199,7 @@ async def test_question_tag_columns_are_not_touched(repo, postgres):
             "question_emotions = %s::jsonb WHERE idx = %s",
             ('[{"text":"q","expression":"","category":"etc"}]', "[]", qa_idx),
         )
-    await AnswerScoringService(repo, TaggingLLM(tagged_evaluation())).process(
+    await AnswerScoringService(repo, FakeRepository([]), TaggingLLM(tagged_evaluation())).process(
         uuid.uuid4(), answer_payload(session_idx, qa_idx, user_idx)
     )
     row = fetch_one(
