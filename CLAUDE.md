@@ -9,6 +9,7 @@ AI 면접 시스템의 AI Worker(FastAPI) 레포지토리. Core API(Spring Boot)
 | 동기 API | `POST /ai/v1/questions/first`, `/next` — pgvector RAG로 본질문 선택, LLM으로 꼬리질문 생성 |
 | `answer.submitted` 소비 | 문항별 채점·피드백 → `interview_qa_logs` 분석 필드 저장 |
 | `interview.completed` 소비 | 레이스 가드 → 종합 리포트 저장, 세션 `COMPLETED` → `report.generated` 발행 |
+| `scoring.requested`·`report.requested` 소비 | 새 흐름(AIS-106). 요청에 담긴 값만으로 계산해 `scoring.finished`·`report.finished`로 돌려준다. 면접 DB를 쓰지 않는다. Core API가 켜기 전에는 요청이 오지 않으며, 옛 두 처리는 AIS-107에서 지운다 |
 | 장애 처리 | 1s→2s→4s 3회 재시도 후 `<토픽>.dlq`, `processed_events` 멱등성 |
 | 상태 확인 | `GET /health`(liveness, `llmProvider`), `GET /health/llm`(LLM 접속 가능 여부). 모드별 기동은 [docs/e2e-llm-modes.md](docs/e2e-llm-modes.md) |
 
@@ -100,8 +101,8 @@ app/
   questions/         # 질문 선택 규칙(policy, 순수 로직)과 QuestionService
   rag/               # 임베딩, pgvector 검색 (base.py: 인터페이스)
   llm/               # LLM Adapter 인터페이스(base.py)·구현, 프롬프트 템플릿, 응답 JSON 파싱
-  consumers/         # answer.submitted, interview.completed Consumer, 재시도·DLQ, 멱등성
-  scoring/           # 문항 채점·종합 리포트 생성 (Consumer와 분리해 단위 테스트)
+  consumers/         # 옛 흐름·새 흐름 Consumer 4개, 재시도·DLQ, 멱등성, 결과 발행
+  scoring/           # 문항 채점·종합 리포트 생성 (Consumer와 분리해 단위 테스트). 새 흐름은 request_service.py
   db/                # 커넥션 풀(pool.py), 리포지토리(Worker 쓰기 책임 범위만)
   core/              # 설정(pydantic-settings), JSON 로깅, traceId contextvars
 tests/unit/  tests/integration/
@@ -131,8 +132,12 @@ Dockerfile           # 멀티 스테이지(CPU torch, 임베딩 모델 포함, �
 - `knowledge_idx`는 FK가 없다. 참조하는 지식 행이 없어도 실패하지 않는다.
 
 ### Kafka
-- 토픽을 만들지 않는다(Core API가 선언). Consumer Group은 `ai-answer-analyzer`, `ai-report-generator`.
-- 처리 순서: `processed_events` INSERT(같은 트랜잭션, 0행이면 건너뜀) → 비즈니스 로직 → 커밋 → `report.generated` 발행 → 오프셋 커밋.
+- 토픽을 만들지 않는다(Core API가 선언). Consumer Group은 옛 처리 `ai-answer-analyzer`·`ai-report-generator`, 새 처리 `ai-scoring-worker`·`ai-report-worker`. 토픽이 없는 Consumer만 재연결을 반복하고 나머지는 정상으로 돈다.
+- 옛 처리 순서: `processed_events` INSERT(같은 트랜잭션, 0행이면 건너뜀) → 비즈니스 로직 → 커밋 → `report.generated` 발행 → 오프셋 커밋.
+- 새 처리(`scoring.requested`·`report.requested`)는 면접 DB와 `processed_events`를 읽지도 쓰지도 않는다. 계산 → 결과 발행 확인 → 오프셋 커밋 순서다.
+  - 핸들러는 직접 발행하지 않고 결과 레코드를 돌려준다. `MessageProcessor`가 발행이 확인될 때까지 레코드를 들고 재시도한다(포기 없음, 처리 예산 밖). 발행 실패로 LLM을 다시 부르거나 `FAILED`를 보내지 않는다.
+  - 재시도 소진·예산 초과는 DLQ 적재 뒤 `FAILED` 결과를 보낸다. 형식 오류는 DLQ에만 넣는다.
+  - 계산은 옛 처리와 같은 함수(`app/scoring/policy.py`, `to_analysis_values`)를 쓴다. 한쪽만 고치지 않는다.
 - 오프셋은 처리(또는 DLQ 적재)가 끝난 뒤 수동 커밋한다. 자동 커밋을 쓰지 않는다.
 - 재시도는 `1s → 2s → 4s` 최대 3회, 그 뒤 `<토픽>.dlq`(같은 파티션, `X-Retry-Count: 3`). 역직렬화·계약 위반은 재시도 없이 DLQ.
 - 멱등성 판단은 본문 `eventId`로 한다. 헤더는 추적용이다.

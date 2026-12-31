@@ -35,7 +35,7 @@
 | `LLM_REPORT_TIMEOUT_SECONDS` | `120` | 종합 리포트(비동기) LLM 타임아웃 |
 | `KAFKA_BOOTSTRAP_SERVERS` | `localhost:9092` | |
 | `KAFKA_CONSUMERS_ENABLED` | `true` | `false`면 Consumer·Producer를 띄우지 않음 (질문 API만 실행) |
-| `KAFKA_ANSWER_CONSUMER_GROUP` `KAFKA_REPORT_CONSUMER_GROUP` | `ai-answer-analyzer` `ai-report-generator` | 계약 값. 바꾸지 않는다 |
+| `KAFKA_ANSWER_CONSUMER_GROUP` `KAFKA_REPORT_CONSUMER_GROUP` | `ai-answer-analyzer` `ai-report-generator` | 계약 값. 바꾸지 않는다. 새 흐름의 그룹(`ai-scoring-worker`·`ai-report-worker`)은 설정이 아니라 `app/consumers/runtime.py`의 상수다 |
 | `KAFKA_RETRY_INITIAL_SECONDS` `KAFKA_RETRY_MULTIPLIER` `KAFKA_RETRY_MAX_ATTEMPTS` | `1` `2` `3` | 1s→2s→4s 재시도 후 `<토픽>.dlq` |
 | `KAFKA_MAX_POLL_INTERVAL_MS` | `900000` | 리포트 생성이 몇 분 걸릴 수 있어 기본(5분)보다 길게 |
 | `REPORT_PENDING_WAIT_SECONDS` `REPORT_PENDING_POLL_SECONDS` | `60` `2` | 레이스 가드 대기 최대 시간·확인 간격 |
