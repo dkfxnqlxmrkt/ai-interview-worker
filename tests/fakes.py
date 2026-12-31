@@ -11,7 +11,7 @@ def make_item(
     occupation: Occupation = Occupation.ICT,
     experience: Experience = Experience.EXPERIENCED,
 ) -> KnowledgeItem:
-    """`질문 {idx}` / `모범 답안 {idx}`를 가진 지식 행."""
+    """`질문 {idx}` / `모범 답안 {idx}` / `요약 {idx}`를 가진 지식 행."""
     return KnowledgeItem(
         idx=idx,
         occupation=occupation.value,
@@ -19,7 +19,7 @@ def make_item(
         intent_category=None,
         question_text=f"질문 {idx}",
         ideal_answer=f"모범 답안 {idx}",
-        answer_summary=None,
+        answer_summary=f"요약 {idx}",
     )
 
 

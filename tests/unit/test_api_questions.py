@@ -102,6 +102,7 @@ async def test_first_returns_contract_json() -> None:
         "questionType": "MAIN",
         "questionText": "질문 8812",
         "knowledgeId": 8812,
+        "idealAnswerSummary": "요약 8812",
     }
     assert response.headers["X-Trace-Id"] == TRACE
 
@@ -120,9 +121,10 @@ async def test_next_follow_up_keeps_null_knowledge_id_key() -> None:
     response = await _post(_make_app(_default_service()), "/ai/v1/questions/next", body)
     assert response.status_code == 200
     data = response.json()
-    assert set(data) == {"questionType", "questionText", "knowledgeId"}
+    assert set(data) == {"questionType", "questionText", "knowledgeId", "idealAnswerSummary"}
     assert data["questionType"] == "FOLLOW_UP"
     assert data["knowledgeId"] is None
+    assert data["idealAnswerSummary"] is None
 
 
 async def test_next_after_follow_up_returns_main() -> None:
@@ -138,15 +140,21 @@ async def test_next_after_follow_up_returns_main() -> None:
     assert response.json()["questionType"] == "MAIN"
 
 
-async def test_next_llm_timeout_returns_main_200() -> None:
+async def test_next_llm_timeout_returns_main_200(caplog) -> None:
     llm = FakeLLMAdapter()
     llm.fail_next(LLMTimeoutError("t"))
     body = _next_body(
         [{"step": 1, "questionType": "MAIN", "questionText": "질문 1", "answerText": "a"}]
     )
-    response = await _post(_make_app(_default_service(llm=llm)), "/ai/v1/questions/next", body)
+    with caplog.at_level(logging.DEBUG):
+        response = await _post(_make_app(_default_service(llm=llm)), "/ai/v1/questions/next", body)
     assert response.status_code == 200
-    assert response.json()["questionType"] == "MAIN"
+    data = response.json()
+    assert data["questionType"] == "MAIN"
+    assert data["idealAnswerSummary"] == f"요약 {data['knowledgeId']}"
+    # 요약 원문은 로그(extra 포함)에 남기지 않는다
+    assert caplog.records
+    assert all("요약" not in str(vars(record)) for record in caplog.records)
 
 
 async def test_knowledge_not_found_returns_503_body() -> None:
@@ -229,9 +237,10 @@ async def test_next_follow_up_uses_previous_main_knowledge_id() -> None:
     response = await _post(_make_app(_default_service()), "/ai/v1/questions/next", body)
     assert response.status_code == 200
     data = response.json()
-    assert set(data) == {"questionType", "questionText", "knowledgeId"}
+    assert set(data) == {"questionType", "questionText", "knowledgeId", "idealAnswerSummary"}
     assert data["questionType"] == "FOLLOW_UP"
     assert data["knowledgeId"] == 3
+    assert data["idealAnswerSummary"] == "요약 3"
     assert isinstance(data["questionText"], str) and data["questionText"]
 
 

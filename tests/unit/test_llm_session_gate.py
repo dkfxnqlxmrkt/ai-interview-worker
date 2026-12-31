@@ -425,6 +425,7 @@ class _NextService:
             question_type=QuestionType.MAIN,
             question_text="다음 질문",
             knowledge_id=1,
+            ideal_answer_summary=None,
             fallback=False,
         )
 

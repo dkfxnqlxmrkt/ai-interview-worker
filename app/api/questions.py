@@ -1,7 +1,7 @@
 """`POST /ai/v1/questions/first`, `/next` (contracts.md 1장).
 
 요청마다 INFO 로그 1줄(questionType, knowledgeId, fallback, elapsedMs, next는 sessionId).
-질문·답변 원문은 로그에 넣지 않는다.
+질문·답변·모범 답안 요약 원문은 로그에 넣지 않는다.
 
 `/next`는 처리가 끝나면(성공·실패 모두) 세션 게이트에 `note_question_served(sessionId, nextStep)`를
 기록한다.
@@ -50,6 +50,7 @@ def _to_response(result: QuestionResult) -> QuestionResponse:
         question_type=result.question_type,
         question_text=result.question_text,
         knowledge_id=result.knowledge_id,
+        ideal_answer_summary=result.ideal_answer_summary,
     )
 
 

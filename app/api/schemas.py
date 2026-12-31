@@ -1,7 +1,8 @@
 """`/ai/v1/questions` 요청·응답 스키마 (contracts.md 1장).
 
 JSON 필드는 camelCase 그대로다. 내부 속성은 snake_case이고 alias로 매핑한다.
-응답은 `by_alias=True`로 직렬화되며 `knowledgeId`는 null이어도 키를 생략하지 않는다.
+응답은 `by_alias=True`로 직렬화된다.
+`knowledgeId`·`idealAnswerSummary`는 null이어도 키를 생략하지 않는다.
 """
 
 from pydantic import BaseModel, ConfigDict
@@ -50,6 +51,7 @@ class QuestionResponse(CamelModel):
     question_type: QuestionType
     question_text: str
     knowledge_id: int | None
+    ideal_answer_summary: str | None  # 근거 지식의 모범 답안 요약
 
 
 class ErrorResponse(CamelModel):

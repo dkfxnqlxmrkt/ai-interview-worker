@@ -25,7 +25,7 @@ model: sonnet
 **API 계약**
 - 경로, 요청·응답 필드 이름(camelCase)·타입·nullable, 상태 코드
 - `FOLLOW_UP` 연속 금지가 LLM 결과와 무관하게 보장되는가
-- 꼬리질문 `knowledgeId` = 직전 `MAIN` 값
+- 꼬리질문 `knowledgeId`·`idealAnswerSummary` = 직전 `MAIN` 값
 - 15초 응답 한도 안에 LLM 타임아웃이 걸려 있는가
 
 **Kafka**

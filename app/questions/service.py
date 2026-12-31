@@ -5,6 +5,8 @@
   남은 질문이 없으면 `exclusion_stages` 순서로 푼다. (AIS-83)
 - 꼬리질문: 직전 본질문의 근거 지식(`find_by_question_text`)을 찾아 LLM으로 생성.
   `knowledge_id`는 그 근거의 idx, 없으면 None.
+- `ideal_answer_summary`는 `knowledge_id`가 가리키는 지식의 `answer_summary` 원문 그대로다.
+  근거나 요약이 없으면 None. (AIS-104)
 - LLM 실패(`LLMError`)는 본질문으로 대체한다. 5xx를 내지 않는다.
 - 대체 본질문 추측 실행(AIS-51): 꼬리질문을 시도할 때 LLM 호출과 동시에 대체용 본질문 후보 조회
   (답변 임베딩 + pgvector, 없으면 무작위)를 Task로 시작한다. Ollama가 CPU를 다 쓰는 동안
@@ -18,7 +20,7 @@
     읽어 "exception was never retrieved" 경고를 막는다.
   - 미리 한 조회가 실패하면 대체 시점에 그 예외가 그대로 나온다(기존 대체 실패와 같은 처리).
   - MAIN이 정해진 경로(직전이 FOLLOW_UP, 무응답, 본질문 수 부족 등)는 추측 실행을 하지 않는다.
-- 질문·답변 원문은 로그에 남기지 않는다.
+- 질문·답변·모범 답안 요약 원문은 로그에 남기지 않는다.
 """
 
 import asyncio
@@ -26,7 +28,7 @@ import logging
 import random
 import time
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 from app.core.enums import Experience, Occupation, QuestionType
 from app.llm.base import FollowUpRequest, LLMAdapter, LLMError, QaTurn
@@ -64,6 +66,7 @@ class QuestionResult:
     question_type: QuestionType
     question_text: str
     knowledge_id: int | None
+    ideal_answer_summary: str | None  # 근거 지식의 answer_summary 원문
     fallback: bool = False  # 꼬리질문 생성 실패로 본질문을 대신 냈는지
     # 대체 시 미리 시작한 본질문 후보 조회를 썼는지, 실패 뒤 그 결과를 기다린 시간(ms). 로그용
     # 대체 시: LLM 실패 시점에 미리 시작한 후보 조회가 이미 끝나 있었는지, 그 뒤 기다린 시간
@@ -155,10 +158,8 @@ class QuestionService:
                 candidates = await prefetch
                 wait_ms = round((time.perf_counter() - waited) * 1000)
                 result = self._choose_main(occupation, experience, candidates)
-                return QuestionResult(
-                    question_type=result.question_type,
-                    question_text=result.question_text,
-                    knowledge_id=result.knowledge_id,
+                return replace(
+                    result,
                     fallback=True,
                     fallback_prefetch_ready=prefetch_ready,
                     fallback_wait_ms=wait_ms,
@@ -192,6 +193,7 @@ class QuestionService:
             question_type=QuestionType.FOLLOW_UP,
             question_text=follow_up.question_text,
             knowledge_id=basis.idx if basis else None,
+            ideal_answer_summary=basis.answer_summary if basis else None,
         )
 
     async def _select_main(
@@ -260,4 +262,5 @@ def _main_result(item: KnowledgeItem) -> QuestionResult:
         question_type=QuestionType.MAIN,
         question_text=item.question_text,
         knowledge_id=item.idx,
+        ideal_answer_summary=item.answer_summary,
     )

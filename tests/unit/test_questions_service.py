@@ -1,6 +1,7 @@
 import json
 import random
 from collections.abc import Sequence
+from dataclasses import replace
 
 import httpx
 import pytest
@@ -118,6 +119,7 @@ async def test_first_question_returns_knowledge_text_and_idx() -> None:
     service, _, _, llm = _service([_item(7)])
     result = await service.first_question(OCC, EXP)
     assert (result.question_type, result.question_text, result.knowledge_id) == (M, "질문 7", 7)
+    assert result.ideal_answer_summary == "요약 7"
     assert result.fallback is False
     assert llm.follow_up_requests == []
 
@@ -148,6 +150,7 @@ async def test_follow_up_uses_previous_main_knowledge_id() -> None:
     result = await service.next_question(OCC, EXP, 2, 5, [_turn(1, M, "질문 3", "제 경험은")])
     assert result.question_type == F
     assert result.knowledge_id == 3
+    assert result.ideal_answer_summary == "요약 3"
     assert repo.find_calls == ["질문 3"]
     request = llm.follow_up_requests[0]
     assert request.main_question == "질문 3"
@@ -161,7 +164,24 @@ async def test_follow_up_knowledge_id_null_without_basis() -> None:
     result = await service.next_question(OCC, EXP, 2, 5, [_turn(1, M, "지식에 없는 질문")])
     assert result.question_type == F
     assert result.knowledge_id is None
+    assert result.ideal_answer_summary is None
     assert llm.follow_up_requests[0].ideal_answer is None
+
+
+@pytest.mark.parametrize("summary", [None, "", "  앞뒤 공백\n그대로  "])
+async def test_ideal_answer_summary_is_passed_through_unchanged(summary: str | None) -> None:
+    """요약이 NULL이면 None, 있으면 다듬지 않은 원문. 본질문·꼬리질문·대체 본질문 모두 같다."""
+    items = [replace(_item(i), answer_summary=summary) for i in (1, 2)]
+    service, _, _, llm = _service(items)
+    first = await service.first_question(OCC, EXP)
+    follow_up = await service.next_question(OCC, EXP, 2, 5, [_turn(1, M, "질문 1")])
+    llm.fail_next(LLMTimeoutError("t"))
+    fallback = await service.next_question(OCC, EXP, 2, 5, [_turn(1, M, "질문 1")])
+    assert [r.question_type for r in (first, follow_up, fallback)] == [M, F, M]
+    assert fallback.fallback is True
+    for result in (first, follow_up, fallback):
+        assert result.knowledge_id is not None
+        assert result.ideal_answer_summary == summary
 
 
 async def test_follow_up_truncates_answer() -> None:
@@ -193,6 +213,7 @@ async def test_llm_failure_falls_back_to_main(error: Exception) -> None:
     assert result.fallback is True
     assert result.question_text != "질문 1"
     assert result.knowledge_id is not None
+    assert result.ideal_answer_summary == f"요약 {result.knowledge_id}"
 
 
 async def test_main_excludes_previous_questions_and_uses_similarity() -> None:
