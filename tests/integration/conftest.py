@@ -220,7 +220,7 @@ def worker_db(create_worker_db, tmp_path_factory) -> DbInfo:
 
 @pytest_asyncio.fixture(scope="session", loop_scope="session")
 async def kafka_bootstrap() -> AsyncIterator[str]:
-    """Kafka 통합 테스트 모듈이 함께 쓰는 브로커(세션 범위). 토픽 6개를 3파티션으로 만든다.
+    """Kafka 통합 테스트 모듈이 함께 쓰는 브로커(세션 범위). 모든 토픽을 3파티션으로 만든다.
 
     런타임(Consumer)은 모듈마다 따로 띄우고 모듈이 끝나면 내린다. 같은 Consumer Group 이름을
     쓰므로 다음 모듈의 런타임은 앞 모듈이 커밋한 오프셋부터 읽는다.

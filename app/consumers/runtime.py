@@ -1,10 +1,14 @@
-"""Kafka 런타임: Producer → 핸들러·프로세서 → Consumer 2개를 백그라운드로 띄우고 정리한다.
+"""Kafka 런타임: Producer → 핸들러·프로세서 → Consumer 4개를 백그라운드로 띄우고 정리한다.
 
 - `start()`는 기다리지 않는다. 백그라운드 태스크가 Producer 기동(실패하면 백오프 재시도) 뒤
   Consumer를 띄운다. Kafka 장애가 앱 기동·질문 API(동기 경로)를 막지 않는다.
 - `stop()`: Consumer 정지(진행 중 처리는 취소, 오프셋 미커밋) → Producer 정지.
 - Consumer Group: `ai-answer-analyzer` ← `answer.submitted`,
   `ai-report-generator` ← `interview.completed`. processed_events에도 같은 이름을 쓴다.
+  새 흐름(AIS-106)은 `ai-scoring-worker` ← `scoring.requested`,
+  `ai-report-worker` ← `report.requested`. Core API가 켜기 전에는 요청이 오지 않는다.
+- Consumer끼리는 독립이다. 토픽이 아직 없는 Consumer만 기동에 실패해 백오프로 재연결하고,
+  토픽이 생기면 읽기 시작한다.
 """
 
 import asyncio
@@ -16,7 +20,12 @@ from collections.abc import Callable
 
 from psycopg_pool import AsyncConnectionPool
 
-from app.consumers.handlers import AnswerSubmittedHandler, InterviewCompletedHandler
+from app.consumers.handlers import (
+    AnswerSubmittedHandler,
+    InterviewCompletedHandler,
+    ReportRequestedHandler,
+    ScoringRequestedHandler,
+)
 from app.consumers.processor import MessageProcessor, Sleep
 from app.consumers.producer import (
     DEFAULT_SEND_TIMEOUT_SECONDS,
@@ -41,8 +50,13 @@ from app.llm.priority import SessionGate
 from app.rag.base import KnowledgeRepository
 from app.scoring.answer_service import AnswerScoringService
 from app.scoring.report_service import ReportService
+from app.scoring.request_service import RequestService
 
 logger = logging.getLogger(__name__)
+
+# 계약 값(3-3 문서 7장)
+SCORING_REQUEST_GROUP = "ai-scoring-worker"
+REPORT_REQUEST_GROUP = "ai-report-worker"
 
 ProducerFactory = Callable[[], KafkaProducerLike]
 ConsumerFactory = Callable[[str], KafkaConsumerLike]  # group_id → consumer
@@ -62,6 +76,7 @@ class KafkaRuntime:
         *,
         answer_service: AnswerScoringService,
         report_service: ReportService,
+        request_service: RequestService,
         answer_group: str,
         report_group: str,
         retry_policy: RetryPolicy,
@@ -77,6 +92,7 @@ class KafkaRuntime:
     ) -> None:
         self._answer_service = answer_service
         self._report_service = report_service
+        self._request_service = request_service
         self._answer_group = answer_group
         self._report_group = report_group
         self._policy = retry_policy
@@ -107,7 +123,7 @@ class KafkaRuntime:
         logger.info("kafka runtime stopped")
 
     async def wait_until_consuming(self, within_seconds: float) -> None:
-        """테스트·진단용: 두 Consumer가 기동(start 완료)할 때까지 기다린다."""
+        """테스트·진단용: 모든 Consumer가 기동(start 완료)할 때까지 기다린다."""
         deadline = time.monotonic() + within_seconds
         while not self.workers:
             if time.monotonic() >= deadline:
@@ -159,6 +175,8 @@ class KafkaRuntime:
         handlers = [
             (self._answer_group, AnswerSubmittedHandler(self._answer_service)),
             (self._report_group, InterviewCompletedHandler(self._report_service, publisher)),
+            (SCORING_REQUEST_GROUP, ScoringRequestedHandler(self._request_service)),
+            (REPORT_REQUEST_GROUP, ReportRequestedHandler(self._request_service)),
         ]
         return [
             ConsumerWorker(
@@ -219,6 +237,7 @@ def build_kafka_runtime(
             evaluation_timeout_seconds=settings.llm_evaluation_timeout_seconds,
             report_timeout_seconds=settings.llm_report_timeout_seconds,
         ),
+        request_service=RequestService(knowledge, llm, session_gate=session_gate),
         answer_group=answer_group,
         report_group=report_group,
         retry_policy=retry_policy_from(settings),

@@ -14,7 +14,7 @@ from decimal import ROUND_HALF_UP, Decimal
 from enum import StrEnum
 from typing import Any
 
-from app.consumers.events import InvalidEventError
+from app.consumers.events import InvalidEventError, ScoringRequestedPayload
 from app.core.enums import Experience, Occupation, QuestionType
 from app.db.interview_repository import IncompleteReportError, QaLogForScoring, QaLogRow
 from app.llm.base import (
@@ -299,9 +299,10 @@ def count_emotions(items: Iterable[QaLogRow]) -> dict[EmotionCategory, int]:
 
 
 def build_evaluation_request(
-    row: QaLogForScoring, knowledge: KnowledgeItem | None
+    row: QaLogForScoring | ScoringRequestedPayload, knowledge: KnowledgeItem | None
 ) -> AnswerEvaluationRequest:
-    """채점 요청. 질문·답변은 DB 값(이벤트 본문 아님), 답변은 길이 제한, NULL 답변은 무응답.
+    """채점 요청. 질문·답변은 DB 값(answer.submitted 본문 아님)이나 scoring.requested의 값.
+    답변은 길이 제한, NULL 답변은 무응답.
     근거 지식(`knowledge`)이 없으면 모범 답안·역량 힌트 없이 채점한다.
 
     태그용 문장 목록은 잘린 답변(LLM이 보는 답변)으로 만든다.
@@ -327,20 +328,38 @@ def build_report_request(
     """
     if not items:
         raise ReportNotReadyError("채점 완료 문항이 없다")
-    intent_counts = count_intents(items)
-    emotion_counts = count_emotions(items)
-    return ReportRequest(
-        occupation=Occupation(occupation),
-        experience=Experience(experience),
-        items=[
+    return to_report_request(
+        Occupation(occupation),
+        Experience(experience),
+        [
             ReportItem(
                 step=item.step,
                 question_type=QuestionType(item.question_type),
                 question_text=item.question_text,
-                answer_text=truncate_answer(item.answer_text or ""),
+                answer_text=item.answer_text or "",
                 score=float(item.score),
                 feedback=item.ai_feedback or "",
             )
+            for item in items
+        ],
+        count_intents(items),
+        count_emotions(items),
+    )
+
+
+def to_report_request(
+    occupation: Occupation,
+    experience: Experience,
+    items: Sequence[ReportItem],
+    intent_counts: dict[IntentCategory, int],
+    emotion_counts: dict[EmotionCategory, int],
+) -> ReportRequest:
+    """옛 처리와 report.requested가 같이 쓰는 마지막 단계: 답변 길이 제한, 빈 태그 분포 제거."""
+    return ReportRequest(
+        occupation=occupation,
+        experience=experience,
+        items=[
+            item.model_copy(update={"answer_text": truncate_answer(item.answer_text)})
             for item in items
         ],
         # 태그가 하나도 없으면 빈 dict — 프롬프트에서 분포 절을 뺀다

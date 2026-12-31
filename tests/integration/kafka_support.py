@@ -11,7 +11,7 @@ import json
 import socket
 import time
 import uuid
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Sequence
 from datetime import datetime
 
 import psycopg
@@ -23,13 +23,24 @@ from app.consumers.events import KST
 
 KAFKA_IMAGE = "apache/kafka:3.8.0"
 PARTITIONS = 3
-TOPICS = [
+OLD_TOPICS = [
     "answer.submitted",
     "answer.submitted.dlq",
     "interview.completed",
     "interview.completed.dlq",
     "report.generated",
     "report.generated.dlq",
+]
+TOPICS = [
+    *OLD_TOPICS,
+    "scoring.requested",
+    "scoring.requested.dlq",
+    "scoring.finished",
+    "scoring.finished.dlq",
+    "report.requested",
+    "report.requested.dlq",
+    "report.finished",
+    "report.finished.dlq",
 ]
 WAIT_SECONDS = 30.0
 
@@ -74,12 +85,12 @@ def kafka_container() -> Iterator[str]:
         yield f"localhost:{port}"
 
 
-async def create_topics(bootstrap: str) -> None:
+async def create_topics(bootstrap: str, names: Sequence[str] = TOPICS) -> None:
     admin = AIOKafkaAdminClient(bootstrap_servers=bootstrap)
     await admin.start()
     try:
         await admin.create_topics(
-            [NewTopic(name, num_partitions=PARTITIONS, replication_factor=1) for name in TOPICS]
+            [NewTopic(name, num_partitions=PARTITIONS, replication_factor=1) for name in names]
         )
     finally:
         await admin.close()
@@ -154,6 +165,17 @@ def for_session(session_idx: int) -> Callable:
             return False
 
     return predicate
+
+
+async def committed_offsets(bootstrap: str, group: str, topic: str) -> dict[int, int]:
+    """그룹이 커밋한 오프셋 (파티션 → 오프셋). 커밋이 없으면 빈 dict."""
+    admin = AIOKafkaAdminClient(bootstrap_servers=bootstrap)
+    await admin.start()
+    try:
+        offsets = await admin.list_consumer_group_offsets(group)
+    finally:
+        await admin.close()
+    return {tp.partition: meta.offset for tp, meta in offsets.items() if tp.topic == topic}
 
 
 # --- DB ----------------------------------------------------------------------------

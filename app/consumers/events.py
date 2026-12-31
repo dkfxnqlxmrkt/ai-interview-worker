@@ -14,20 +14,26 @@ from pydantic import (
     BaseModel,
     ConfigDict,
     Field,
+    NonNegativeInt,
     ValidationError,
     field_serializer,
     model_validator,
 )
 from pydantic.alias_generators import to_camel
 
-from app.core.enums import Experience, Occupation
+from app.core.enums import Experience, Occupation, QuestionType
 from app.core.trace import TRACE_ID_PATTERN
+from app.llm.base import CategoryScores, EmotionCategory, IntentCategory
 
 KST = timezone(timedelta(hours=9))
 
 TOPIC_ANSWER_SUBMITTED = "answer.submitted"
 TOPIC_INTERVIEW_COMPLETED = "interview.completed"
 TOPIC_REPORT_GENERATED = "report.generated"
+TOPIC_SCORING_REQUESTED = "scoring.requested"
+TOPIC_SCORING_FINISHED = "scoring.finished"
+TOPIC_REPORT_REQUESTED = "report.requested"
+TOPIC_REPORT_FINISHED = "report.finished"
 DLQ_SUFFIX = ".dlq"
 
 HEADER_TRACE_ID = "X-Trace-Id"
@@ -38,6 +44,8 @@ HEADER_RETRY_COUNT = "X-Retry-Count"
 # 같은 원본 이벤트를 다시 처리해 재발행해도 eventId가 같으므로
 # 이메일은 알림 서비스의 processed_events가, 화면 알림은 프론트엔드가 SSE id로 중복을 거른다.
 REPORT_EVENT_NAMESPACE = uuid.UUID("6f1c2a3e-8a8f-4b55-9a3e-2b7d4c1e0a90")
+# scoring.finished·report.finished의 eventId용. 같은 요청의 같은 status 결과는 항상 같은 eventId다
+RESULT_EVENT_NAMESPACE = uuid.UUID("b3f0c8d4-52a7-4e0b-8f6d-91c27e5ad318")
 
 
 class InvalidEventError(Exception):
@@ -52,6 +60,10 @@ class EventType(StrEnum):
     ANSWER_SUBMITTED = "ANSWER_SUBMITTED"
     INTERVIEW_COMPLETED = "INTERVIEW_COMPLETED"
     REPORT_GENERATED = "REPORT_GENERATED"
+    SCORING_REQUESTED = "SCORING_REQUESTED"
+    SCORING_FINISHED = "SCORING_FINISHED"
+    REPORT_REQUESTED = "REPORT_REQUESTED"
+    REPORT_FINISHED = "REPORT_FINISHED"
 
 
 class AnswerSubmittedPayload(_CamelModel):
@@ -98,6 +110,64 @@ class ReportGeneratedPayload(_CamelModel):
         if self.status == ReportStatus.FAILED and has_values != (False, False):
             raise ValueError("FAILED report.generated requires null reportId and totalScore")
         return self
+
+
+class ScoringRequestedPayload(_CamelModel):
+    session_id: int = Field(ge=1)
+    qa_log_id: int = Field(ge=1)
+    occupation: Occupation
+    experience: Experience
+    question_text: str = Field(min_length=1)
+    answer_text: str  # 빈 문자열은 무응답 (채점 대상)
+    knowledge_id: int | None = Field(ge=1)  # 키는 필수, 근거가 없으면 null
+
+
+class ReportRequestedItem(_CamelModel):
+    step: int = Field(ge=1)
+    question_type: QuestionType
+    question_text: str = Field(min_length=1)
+    answer_text: str
+    score: float = Field(ge=0, le=100)
+    feedback: str = Field(min_length=1)
+
+
+class ReportRequestedPayload(_CamelModel):
+    session_id: int = Field(ge=1)
+    occupation: Occupation
+    experience: Experience
+    items: list[ReportRequestedItem] = Field(min_length=1)
+    # 없는 분류는 0과 같다
+    intent_counts: dict[IntentCategory, NonNegativeInt]
+    emotion_counts: dict[EmotionCategory, NonNegativeInt]
+
+
+class ResultStatus(StrEnum):
+    COMPLETED = "COMPLETED"
+    FAILED = "FAILED"
+
+
+class ScoringFinishedPayload(_CamelModel):
+    """FAILED면 결과 값을 넘기지 않는다(모두 null로 직렬화된다). ReportFinishedPayload도 같다."""
+
+    session_id: int
+    qa_log_id: int
+    request_id: uuid.UUID
+    status: ResultStatus
+    score: float | None = None
+    feedback: str | None = None
+    summary: str | None = None
+    intents: list[dict[str, str]] | None = None
+    emotions: list[dict[str, str]] | None = None
+
+
+class ReportFinishedPayload(_CamelModel):
+    session_id: int
+    request_id: uuid.UUID
+    status: ResultStatus
+    category_scores: CategoryScores | None = None
+    overall_feedback: str | None = None
+    strengths: list[str] | None = None
+    weaknesses: list[str] | None = None
 
 
 class EventEnvelope[P: BaseModel](_CamelModel):
@@ -154,6 +224,19 @@ def build_report_generated(
         trace_id=trace_id,
         event_type=EventType.REPORT_GENERATED,
         occurred_at=occurred_at,
+        payload=payload,
+    )
+
+
+def build_result[P: ScoringFinishedPayload | ReportFinishedPayload](
+    event_type: EventType, trace_id: str, payload: P
+) -> EventEnvelope[P]:
+    """scoring.finished·report.finished 봉투. eventId는 (요청 eventId, status)로 결정적이다."""
+    return EventEnvelope[type(payload)](
+        event_id=uuid.uuid5(RESULT_EVENT_NAMESPACE, f"{payload.request_id}:{payload.status}"),
+        trace_id=trace_id,
+        event_type=event_type,
+        occurred_at=datetime.now(KST),
         payload=payload,
     )
 
