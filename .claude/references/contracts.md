@@ -14,7 +14,7 @@ AI Worker가 지켜야 하는 외부 계약(API·Kafka·DB)을 Confluence 설계
 
 **기계 검증 원본**은 backend `src/test/resources/contracts/`(JSON Schema 2020-12와 예시, README에 규칙)다. 1장 API·2장 이벤트 본문은 `tests/unit/test_contracts.py`(+ 통합 테스트의 `assert_contract`)가 이 폴더로 검증한다. 계약을 바꿀 때는 원본 문서 → backend 계약 폴더 → 이 레포 순서다(이 레포에서 계약 파일을 만들거나 고치지 않는다).
 
-마지막 동기화: 2026-12-30 (3-1 v14, 3-2 v37(2026-12-31), 3-3 v28, 4-2 v6, 4-3 v2)
+마지막 동기화: 2026-12-30 (3-1 v16(2026-12-31), 3-2 v37(2026-12-31), 3-3 v28, 4-2 v6, 4-3 v2)
 
 ---
 
@@ -156,7 +156,15 @@ Core API는 본문을 해석하지 않고 상태 코드로만 처리한다(4xx·
 
 ## 3. DB 쓰기 책임·상태 전이 (3-3 문서 4장)
 
-Core API와 같은 PostgreSQL을 쓴다. **스키마는 backend Flyway가 원본이며 Worker는 DDL을 실행하지 않는다.**
+같은 PostgreSQL 서버의 DB 두 개를 쓴다(AIS-105, 2-1 문서 5-6·3-1 문서 14-2).
+
+| DB | 접속 | Worker가 하는 일 | 스키마 원본 |
+| --- | --- | --- | --- |
+| 면접 DB `ai_interview` | `DB_*` | 문항·세션 읽기, 채점·리포트·`processed_events` 쓰기(아래 표) | backend Flyway. Worker는 DDL을 실행하지 않는다 |
+| Worker DB `ai_interview_worker` | `WORKER_DB_*` | 지식(`interview_knowledge`) 읽기, LLM 게이트 조율(advisory lock, `LISTEN/NOTIFY`) | 이 레포의 Alembic(`migrations/`). 데이터는 data-pipeline이 넣는다 |
+
+- `WORKER_DB_NAME`이 없으면 지식·조율도 면접 DB를 쓴다. 전환 전 환경과 되돌리기용이다.
+- 면접 DB에도 옛 `interview_knowledge`가 남아 있다(분리가 끝나면 삭제). Worker DB의 테이블은 구조와 번호(`idx`)가 같다.
 
 ### Worker가 쓰는 것 (이 외에는 쓰지 않는다)
 
@@ -222,7 +230,7 @@ processed_events   (event_id UUID, consumer_group VARCHAR(100), processed_at) --
 ```
 
 - `user_idx`는 회원 번호만 담는다. 회원 테이블은 계정 서비스(`ai-interview-account`)의 전용 DB(`ai_interview_account`)에 있다. 면접 DB에는 외래 키(V11, AIS-99)도 테이블(V12, AIS-101)도 없다. Worker는 회원 데이터를 읽거나 쓰지 않는다.
-- `knowledge_idx`는 FK가 없는 논리 참조다(ETL `TRUNCATE` 재적재 호환). 없는 idx일 수 있으므로 조회 결과가 비어도 실패하지 않게 한다.
+- `knowledge_idx`는 Worker DB `interview_knowledge.idx`의 논리 참조다(FK 없음, DB가 달라 조인할 수 없다). NULL이거나 없는 idx면 모범 답안 없이 채점한다. Worker DB 접속 실패는 다른 DB 오류처럼 재시도한다.
 - `category_scores`: `{"expertise", "logic", "communication", "attitude"}`, 각 0~100. `score`·`total_score`는 0~100, 소수 둘째 자리.
 - V5(3-1 문서 6장, AIS-67): 리포트 네 컬럼 NOT NULL에 CHECK 추가 — `category_scores`는 네 범주가 모두 JSON 숫자인 객체, `strengths`·`weaknesses`는 JSON 배열(빈 배열 허용). 점수 범위(0~100)는 DB가 아니라 Worker 검증(pydantic)과 계약 테스트가 맡는다.
 
@@ -263,11 +271,11 @@ processed_events   (event_id UUID, consumer_group VARCHAR(100), processed_at) --
 
 - **LLM 우선순위:** 꼬리질문(동기 API)을 우선한다. 채점·리포트 LLM 호출은 전체 Worker(Pod) 합계 동시 1건(`LLM_BACKGROUND_CONCURRENCY`), answer.submitted 채점은 그 세션의 다음 질문 응답(답변 `step`보다 큰 `nextStep`의 `/questions/next` 종료, 문항 순번으로 판정)이나 면접 종료(`interview.completed`)를 최대 30초 기다린 뒤 시작하고(고정 지연 없음), 리포트·리포트 워커 직접 채점은 시작 전 3초 지연한다. 모두 마지막 꼬리질문 뒤 5초가 지날 때까지 대기한다(CPU Ollama는 요청을 하나씩 처리). 리포트 계열 3초 지연은 첫 시도에만 적용한다.
 - **실행 중 호출 선점(AIS-51):** 꼬리질문이 시작되면 실행 중인 채점·리포트 LLM 요청을 취소하고(Ollama도 생성 중단, 실측 확인) 꼬리질문 종료 + quiet 뒤 처음부터 다시 실행한다. 선점은 실패가 아니다(재시도·DLQ 무관, 호출 타임아웃은 시도마다 새로 잼). 남은 처리 예산 − 남은 작업 예약(남은 호출 타임아웃 합 + 남은 호출 수 × 63초) ≥ 재실행 비용 상한(꼬리질문 타임아웃 + quiet + 60초 + 호출 타임아웃: 채점 136초·리포트 196초)일 때만 선점하므로 선점 때문에 예산을 넘지 않는다. 보조 상한 호출당 3회(`LLM_BACKGROUND_MAX_PREEMPTIONS`). 한계(CPU 추론, 지연 증가, 최악 조건 5문항 이상 예산 초과는 기존 한계, Worker 간 조율 한계)는 3-3 문서 6-5 경고 패널.
-- **Worker 간 게이트 공유(AIS-64):** 조율 상태는 PostgreSQL로 공유한다(새 테이블·인프라 없음).
+- **Worker 간 게이트 공유(AIS-64):** 조율 상태는 Worker DB(PostgreSQL)로 공유한다(새 테이블·인프라 없음).
   - 동시 1건: `pg_try_advisory_lock`으로 잡는다. Pod가 죽으면 연결과 함께 풀린다.
   - 꼬리질문 시작·종료: `LISTEN/NOTIFY`로 알린다. 종료 알림이 없으면 13초 뒤 끝난 것으로 본다.
   - 세션 대기 해제: 메모리에 기록이 없으면 `interview_sessions.status`와 다음 문항 `step`으로 판단한다.
-  - 인터페이스는 `GateCoordinator`이고, DB 연결이 Pod당 2개 늘어난다(최대 7개).
+  - 인터페이스는 `GateCoordinator`이고, Worker DB 연결을 Pod당 2개 더 쓴다(연결 수는 env.md).
   - 자리 대기 상한: 처리 예산에서 뒤 작업 예약과 이번 호출 비용을 뺀 값까지만 기다린다(처리 시작 직후 채점 357초·리포트 297초). 넘으면 WARNING을 남기고 자리 없이 진행한다. 그래서 동시 1건은 보장이 아니라 목표다.
   - 조율 연결 장애: 경고를 남기고 프로세스 안 게이트로 동작하며, 2초마다 다시 연결한다. 꼬리질문은 DB 조율을 기다리지 않는다.
   - 한계: 자리 순서가 FIFO가 아니다. 새로 뜬 Pod는 진행 중인 꼬리질문 1건과 겹칠 수 있다. 자리 대기가 60초를 넘으면 같은 답변을 중복 채점할 수 있다(결과는 정상, LLM 호출 1건 낭비).

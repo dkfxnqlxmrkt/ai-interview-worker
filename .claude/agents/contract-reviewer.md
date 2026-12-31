@@ -40,7 +40,8 @@ model: sonnet
 **DB**
 - Worker 쓰기 책임 밖의 컬럼을 쓰는 코드 (`grep`으로 UPDATE/INSERT 대상 전수 확인)
 - 조건부 갱신과 갱신 행 수 확인
-- DDL·마이그레이션 파일 존재 여부
+- `migrations/`(Worker 전용 DB용 Alembic) 밖의 DDL·마이그레이션 파일 존재 여부. `migrations/`가 면접 DB 테이블을 건드리지 않는지
+- 면접 DB 조회에 `interview_knowledge`가 들어 있지 않은지(지식은 Worker DB에서 `find_by_idx`로 읽는다)
 - 스키마와 컬럼 이름·타입 불일치 (backend `V*.sql`과 대조)
 
 **로그·보안**

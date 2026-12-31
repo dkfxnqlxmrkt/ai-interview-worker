@@ -25,8 +25,8 @@
       "pattern": "^(pyproject\\.toml|(requirements|constraints)[^/]*\\.txt|uv\\.lock|Dockerfile|Jenkinsfile)$"
     },
     {
-      "title": "스키마·DDL (이 레포에 있으면 안 됨)",
-      "pattern": "(\\.sql$|/migrations?/|^alembic)"
+      "title": "Worker 전용 DB 스키마 (Alembic. 면접 DB DDL은 이 레포에 두지 않는다)",
+      "pattern": "(\\.sql$|(^|/)migrations?/|^alembic)"
     }
   ]
 }

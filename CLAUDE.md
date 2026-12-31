@@ -18,7 +18,7 @@ AI 면접 시스템의 AI Worker(FastAPI) 레포지토리. Core API(Spring Boot)
 
 - Python 3.13, FastAPI, Pydantic v2 / pydantic-settings, uvicorn
 - 패키지 관리: `pip` + `pyproject.toml`(하한) + `constraints.txt`(간접 의존성까지 고정 버전, 로컬·CI·이미지 공용) (venv `.venv`)
-- DB: PostgreSQL + pgvector, **psycopg3 async(`AsyncConnectionPool`) + raw SQL** (ORM 없음). `localhost:5432` (`ai-interview-infra` docker compose)
+- DB: PostgreSQL + pgvector, **psycopg3 async(`AsyncConnectionPool`) + raw SQL** (ORM 없음). `localhost:5432` (`ai-interview-infra` docker compose). DB는 둘이다: 면접 DB(`DB_*`)와 Worker 전용 DB(`WORKER_DB_*`, 지식·LLM 게이트 조율, 스키마는 Alembic)
 - Kafka (`localhost:9092`, KRaft 단일 브로커), 클라이언트 `aiokafka` (수동 오프셋 커밋, 멱등 Producer)
 - 임베딩: `sentence-transformers` `jhgan/ko-sroberta-multitask` (768차원, data-pipeline과 같은 모델), CPU torch
 - LLM: `LLMAdapter` 프로토콜. 기본 구현 Ollama(`qwen2.5:3b`, `/api/chat` + JSON Schema `format`), 테스트용 `FakeLLMAdapter`
@@ -39,12 +39,13 @@ pytest -m integration                       # Testcontainers 통합 테스트만
 pytest -m llm                               # 실제 Ollama 호출 테스트 (Ollama 실행 필요)
 pytest -k <이름>                             # 단일 테스트
 ruff format . && ruff check --fix .         # 포맷·린트
+alembic upgrade head                        # Worker 전용 DB 마이그레이션 (WORKER_DB_NAME 필수, 없으면 거부)
 docker build -t ai-interview-worker:local . # 컨테이너 이미지 (실행·환경변수·측정값: docs/docker.md)
 ```
 
 - `-s`, `-v`, `--log-cli-level`은 원인 분석에 필요할 때만 쓴다.
 - 통합 테스트는 Docker가 실행 중이어야 한다. (Testcontainers가 `pgvector/pgvector:pg17`·`apache/kafka:3.8.0`을 띄운다 — backend와 같은 이미지)
-- 통합 테스트 DB 스키마는 backend의 Flyway SQL(`../ai-interview-backend/src/main/resources/db/migration/V*.sql`)을 순서대로 적용해 만든다. 스키마를 직접 정의하지 않는다.
+- 통합 테스트는 DB를 둘로 나눈다. 면접 DB(`postgres`·`pool`)는 backend의 Flyway SQL(`../ai-interview-backend/src/main/resources/db/migration/V*.sql`)을 순서대로 적용해 만들고, Worker DB(`worker_db`·`worker_pool`)는 이 레포의 Alembic으로 만든다. 지식 시드는 Worker DB에만 넣는다(면접 DB의 옛 `interview_knowledge`는 비워 둔다).
 - 단위 테스트에서 LLM·임베딩 모델은 가짜 구현(fake)으로 바꾼다. 실제 LLM을 호출하는 테스트는 기본 실행에서 빼고 마커로 분리한다.
 - 로컬 비밀값은 infra `.env`(`../ai-interview-infra/.env`, 키 목록은 infra `.env.example`) 하나를 채우면 된다. 앱은 레포 루트에서 실행할 때 이 파일을 읽는다. 레포 `.env`는 infra 값을 덮어쓸 때만 만든다. 우선순위: 환경변수 > 레포 `.env` > infra `.env`. Claude는 `.env`를 읽지 않고(권한 규칙으로 차단, 키 목록인 `.env.example`은 읽을 수 있다) 커밋하지 않는다.
 - 테스트는 env 파일을 읽지 않는다(`tests/conftest.py`). 개발자 PC의 `.env`가 테스트 결과를 바꾸지 않는다.
@@ -80,6 +81,7 @@ pytest tests/unit                       # Docker가 없을 때: 단위 테스트
   - 내부 API `/ai/v1/*`(`app/api/`): 요청·응답 필드 변경 여부, backend 대응 필요 여부. 호환되지 않으면 `BREAKING CHANGE`
   - Kafka(`app/consumers/`): 토픽·헤더·본문·재시도/DLQ 변경 여부
   - DB 쓰기(`app/db/`): contracts.md 3장 Worker 쓰기 책임 범위 안인지
+  - Worker DB 스키마(`migrations/`): 배포 순서(마이그레이션 → 새 이미지), 이전 이미지와 함께 돌아도 되는지, data-pipeline 대응 필요 여부
   - LLM·임베딩(`app/llm/`, `app/rag/`): 프롬프트·모델·타임아웃 변경과 그 근거(측정값)
   - 설정·의존성: 새 환경변수(`.claude/references/env.md` 갱신 여부), 추가·변경한 패키지
 - 계약(API·Kafka·DB 쓰기)에 닿는 변경은 PR 전에 `contract-reviewer` 서브에이전트로 검토하고, 지적을 반영한다. 구현은 이 세션이 직접 한다.
@@ -103,6 +105,7 @@ app/
   db/                # 커넥션 풀(pool.py), 리포지토리(Worker 쓰기 책임 범위만)
   core/              # 설정(pydantic-settings), JSON 로깅, traceId contextvars
 tests/unit/  tests/integration/
+migrations/          # Worker 전용 DB의 Alembic 마이그레이션(env.py, versions/). 설정은 루트 alembic.ini
 docs/                # 운영 문서 (E2E용 LLM 모드별 기동: e2e-llm-modes.md, 컨테이너 이미지: docker.md)
 Dockerfile           # 멀티 스테이지(CPU torch, 임베딩 모델 포함, 비루트). .dockerignore는 허용 목록
 ```
@@ -116,7 +119,13 @@ Dockerfile           # 멀티 스테이지(CPU torch, 임베딩 모델 포함, �
 - LLM 출력은 Pydantic 모델로 검증한다. 파싱 실패는 명시적인 예외로 바꾸고, 점수는 0~100 범위로 검증한다.
 
 ### DB
-- 스키마는 backend Flyway가 원본이다. 이 레포에서 DDL·마이그레이션(Alembic 등)을 만들지 않는다. (`protect-schema` 훅이 차단)
+- DB마다 스키마 주인이 다르다(AIS-105).
+  - 면접 DB: backend Flyway가 원본이다. 이 레포에서 DDL·마이그레이션을 만들지 않는다.
+  - Worker 전용 DB(`interview_knowledge`): 이 레포의 `migrations/versions/*.py`(Alembic)가 원본이다. 이미 배포된 버전은 고치지 않고 새 버전을 추가한다. 확장(`vector`)·DB·계정은 관리자 작업이 만든다. 데이터는 data-pipeline이 넣는다.
+  - `protect-schema` 훅은 `migrations/*.py`·`alembic.ini`만 허용하고 그 밖의 SQL·마이그레이션 파일과 backend Flyway 수정을 차단한다.
+- `migrations/env.py`에는 앱의 설정·로깅만 가져온다(임베딩 모델·torch를 불러오지 않는다).
+- 두 DB는 조인할 수 없다. 면접 DB 조회에 `interview_knowledge`를 넣지 않고 `KnowledgeRepository.find_by_idx`로 읽는다. Worker DB 접속 실패를 "지식 없음"으로 삼키지 않는다(재시도 대상).
+- `WORKER_DB_NAME`이 없으면 지식·조율도 면접 DB를 쓰고 풀을 하나만 연다(되돌리는 방법). 접속 규칙은 `Settings.for_worker_db`에만 둔다.
 - Worker는 contracts.md 3장 "Worker가 쓰는 것"의 컬럼만 쓴다. Core API 소유 컬럼(`answer_text`, `finished_at`, `SKIPPED` 처리 등)은 읽기만 한다.
 - 상태 변경은 조건부 갱신(`UPDATE ... WHERE status = :expected`)으로 하고 갱신 행 수를 확인한다.
 - `knowledge_idx`는 FK가 없다. 참조하는 지식 행이 없어도 실패하지 않는다.
@@ -132,7 +141,7 @@ Dockerfile           # 멀티 스테이지(CPU torch, 임베딩 모델 포함, �
 ### LLM 호출
 - LLM 어댑터는 `create_llm_adapter`로 만든 뒤 반드시 `wrap_with_priority`로 감싸 **한 인스턴스**를 질문 서비스와 Kafka 런타임이 함께 쓴다(`app/main.py`). 감싸지 않으면 꼬리질문 우선 게이트가 적용되지 않아 채점 중 꼬리질문이 타임아웃(11초)을 넘겨 MAIN 대체된다.
 - 꼬리질문은 동기(11s, 요청 데드라인 13s 안), 채점·리포트는 비동기(60s·120s, 전체 Pod 합계 동시 1건 목표)다.
-- 게이트 상태는 `GateCoordinator`(`app/llm/coordination.py`)로 Pod 간에 공유한다. 실제 LLM은 PostgreSQL(`app/llm/pg_coordination.py`: advisory lock, LISTEN/NOTIFY, Pod당 전용 연결 2개), fake·단위 테스트는 프로세스 내 구현을 쓴다. 동시 1건은 보장이 아니다: 처리 예산에서 계산한 대기 상한을 넘거나 조율용 DB 연결이 끊기면 겹쳐 실행한다. 꼬리질문은 조율용 DB를 기다리지 않는다.
+- 게이트 상태는 `GateCoordinator`(`app/llm/coordination.py`)로 Pod 간에 공유한다. 실제 LLM은 Worker DB(`app/llm/pg_coordination.py`: advisory lock, LISTEN/NOTIFY, Pod당 전용 연결 2개. 세션 상태만 면접 DB에서 읽는다), fake·단위 테스트는 프로세스 내 구현을 쓴다. 동시 1건은 보장이 아니다: 처리 예산에서 계산한 대기 상한을 넘거나 조율용 DB 연결이 끊기면 겹쳐 실행한다. 꼬리질문은 조율용 DB를 기다리지 않는다.
 - 꼬리질문을 시도할 때 대체용 본질문 후보 조회(임베딩 + pgvector)를 LLM 호출과 동시에 시작한다(`QuestionService`, 추측 실행). 대체가 타임아웃 시점에 끝나 있어 데드라인(13s)을 넘기지 않는다. 무작위 선택은 대체 확정 뒤에 하므로 선택 결과는 기존 대체와 같고, 꼬리질문이 성공하면 조회 Task를 취소한다.
 - 꼬리질문이 시작되면 실행 중인 채점·리포트 LLM 호출을 취소(선점)하고, 꼬리질문 종료 + quiet 뒤 같은 요청을 처음부터 다시 실행한다. 선점은 예외가 아니며(호출자는 결과를 늦게 받을 뿐) per-call 타임아웃은 시도마다 새로 잰다. 선점 여부는 메시지 처리 데드라인(Processor가 바인딩)까지 남은 예산에서 남은 작업 예약 시간(ReportService가 바인딩한 뒤 호출 타임아웃 합 + 뒤 호출 수 × 호출당 대기 상한 63s, `app/core/deadline.py`)을 뺀 값이 재실행 비용 상한 이상인지로 판단한다(선점 때문에 처리 예산을 넘지 않음). `LLM_BACKGROUND_MAX_PREEMPTIONS`(3)는 보조 상한. 바깥 취소(종료·처리 예산)는 그대로 전파한다.
 

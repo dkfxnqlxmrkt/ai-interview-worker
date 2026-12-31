@@ -1,9 +1,9 @@
 """환경변수 기반 설정. 키 목록은 CLAUDE.md "환경변수" 절과 맞춘다."""
 
 from functools import lru_cache
-from typing import Literal
+from typing import Any, Literal
 
-from pydantic import Field, SecretStr, model_validator
+from pydantic import Field, SecretStr, ValidationInfo, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 # 로컬 env 파일. 경로는 실행 디렉터리(레포 루트) 기준이다.
@@ -17,7 +17,12 @@ FOLLOW_UP_FALLBACK_MARGIN_SECONDS = 1.5
 
 
 class Settings(BaseSettings):
-    model_config = SettingsConfigDict(env_file=ENV_FILES, env_file_encoding="utf-8", extra="ignore")
+    model_config = SettingsConfigDict(
+        env_file=ENV_FILES,
+        env_file_encoding="utf-8",
+        extra="ignore",
+        hide_input_in_errors=True,  # 검증 오류 메시지에 비밀번호가 섞여 나오지 않게 한다
+    )
 
     service_name: str = "ai-worker"
     log_level: str = "INFO"
@@ -33,6 +38,14 @@ class Settings(BaseSettings):
     # DB 장애 시 15초 응답 한도를 넘기지 않도록 짧게 둔다
     db_pool_timeout_seconds: float = Field(default=3.0, gt=0, lt=15)
     db_statement_timeout_ms: int = Field(default=2000, gt=0)
+
+    # Worker 전용 DB(지식 조회·LLM 게이트 조율, AIS-105). WORKER_DB_NAME이 없으면 나머지
+    # WORKER_DB_*는 무시하고 지식·조율도 DB_*를 쓴다. HOST·PORT·PASSWORD는 없으면 DB_* 값.
+    worker_db_name: str | None = None
+    worker_db_user: str = "ai_interview_worker"
+    worker_db_password: SecretStr | None = None
+    worker_db_host: str | None = None
+    worker_db_port: int | None = None
 
     # 임베딩: interview_knowledge 적재 모델과 같아야 한다 (contracts.md 3장 임베딩)
     embedding_model_name: str = "jhgan/ko-sroberta-multitask"
@@ -100,6 +113,33 @@ class Settings(BaseSettings):
     # 대기 후에도 남은 PENDING·ANALYZING·FAILED 문항은 리포트 워커가 직접 채점한다
     report_pending_wait_seconds: float = Field(default=60.0, ge=0)
     report_pending_poll_seconds: float = Field(default=2.0, gt=0)
+
+    @field_validator(
+        "worker_db_name",
+        "worker_db_user",
+        "worker_db_password",
+        "worker_db_host",
+        "worker_db_port",
+        mode="before",
+    )
+    @classmethod
+    def _empty_worker_db_value_is_unset(cls, value: Any, info: ValidationInfo) -> Any:
+        """compose의 `${WORKER_DB_NAME:-}`처럼 빈 문자열로 들어온 값은 없는 것으로 본다."""
+        return cls.model_fields[info.field_name].default if value == "" else value
+
+    def for_worker_db(self) -> "Settings":
+        """`db_*`를 Worker DB 접속 값으로 바꾼 설정. `WORKER_DB_NAME`이 없으면 그대로다."""
+        if self.worker_db_name is None:
+            return self
+        return self.model_copy(
+            update={
+                "db_name": self.worker_db_name,
+                "db_user": self.worker_db_user,
+                "db_password": self.worker_db_password or self.db_password,
+                "db_host": self.worker_db_host or self.db_host,
+                "db_port": self.worker_db_port or self.db_port,
+            }
+        )
 
     @model_validator(mode="after")
     def _llm_timeout_within_request_deadline(self) -> "Settings":

@@ -3,7 +3,7 @@
 #
 # builder: venv에 CPU torch와 의존성을 설치한다.
 # model:   임베딩 모델을 HF 캐시에 받아 두고 오프라인 로드를 확인한다.
-# runtime: venv·모델 캐시·app/만 복사하고 비루트 사용자로 uvicorn을 실행한다.
+# runtime: venv·모델 캐시·app/·마이그레이션만 복사하고 비루트 사용자로 uvicorn을 실행한다.
 
 ARG PYTHON_IMAGE=python:3.13-slim
 
@@ -48,6 +48,9 @@ COPY --from=builder /opt/venv /opt/venv
 COPY --from=model /opt/hf /opt/hf
 WORKDIR /app
 COPY app/ /app/app/
+# Worker DB 마이그레이션: `alembic upgrade head` (docs/docker.md)
+COPY alembic.ini /app/alembic.ini
+COPY migrations/ /app/migrations/
 USER app
 EXPOSE 8000
 HEALTHCHECK --interval=10s --timeout=3s --start-period=60s --retries=3 \

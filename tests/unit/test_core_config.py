@@ -106,3 +106,69 @@ def test_missing_env_files_fall_back_to_environment(
 def test_missing_env_files_and_password_fail_fast(env_dirs: tuple[Path, Path]):
     with pytest.raises(ValidationError, match="db_password"):
         Settings(_env_file=ENV_FILES)
+
+
+# --- Worker DB 접속 규칙 (AIS-105) ---------------------------------------------------
+
+
+def _db(settings: Settings) -> tuple:
+    db = settings.for_worker_db()
+    return (db.db_name, db.db_user, db.db_password.get_secret_value(), db.db_host, db.db_port)
+
+
+INTERVIEW_DB = {
+    "DB_NAME": "interview",
+    "DB_USER": "app",
+    "DB_PASSWORD": "pw",
+    "DB_HOST": "pg",
+    "DB_PORT": "5433",
+}
+
+
+@pytest.mark.parametrize(
+    ("worker_env", "expected"),
+    [
+        ({}, ("interview", "app", "pw", "pg", 5433)),
+        # 이름이 없으면(빈 값 포함) 나머지 WORKER_DB_*는 무시한다
+        (
+            {"WORKER_DB_NAME": "", "WORKER_DB_USER": "w", "WORKER_DB_HOST": "other"},
+            ("interview", "app", "pw", "pg", 5433),
+        ),
+        ({"WORKER_DB_NAME": "worker"}, ("worker", "ai_interview_worker", "pw", "pg", 5433)),
+        (
+            {
+                "WORKER_DB_NAME": "worker",
+                "WORKER_DB_USER": "",
+                "WORKER_DB_PASSWORD": "",
+                "WORKER_DB_HOST": "",
+                "WORKER_DB_PORT": "",
+            },
+            ("worker", "ai_interview_worker", "pw", "pg", 5433),
+        ),
+        (
+            {
+                "WORKER_DB_NAME": "worker",
+                "WORKER_DB_USER": "w",
+                "WORKER_DB_PASSWORD": "wpw",
+                "WORKER_DB_HOST": "wpg",
+                "WORKER_DB_PORT": "6000",
+            },
+            ("worker", "w", "wpw", "wpg", 6000),
+        ),
+    ],
+)
+def test_worker_db_connection_rules(monkeypatch: pytest.MonkeyPatch, worker_env, expected):
+    for key, value in {**INTERVIEW_DB, **worker_env}.items():
+        monkeypatch.setenv(key, value)
+    settings = Settings()
+    assert _db(settings) == expected
+    assert _db(settings.for_worker_db()) == expected  # 두 번 바꿔도 같다
+    assert (settings.db_name, settings.db_user) == ("interview", "app")  # 원래 설정은 그대로
+
+
+def test_validation_error_does_not_show_values(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.delenv("DB_PASSWORD", raising=False)
+    monkeypatch.setenv("WORKER_DB_PASSWORD", "worker-secret")
+    with pytest.raises(ValidationError) as error:
+        Settings()
+    assert "worker-secret" not in str(error.value)
