@@ -99,7 +99,7 @@ class _AnswerTag(BaseModel):
 
 
 class IntentTag(_AnswerTag):
-    """의도 태그. 저장 시 번호를 원문 문장으로 바꾸고 expression은 빈 문자열로 둔다."""
+    """의도 태그. 결과로 보낼 때 번호를 원문 문장으로 바꾸고 expression은 빈 문자열로 둔다."""
 
     category: IntentCategory
 
@@ -150,11 +150,11 @@ def _require_tag_fields(schema: dict[str, Any]) -> None:
 
 
 class AnswerEvaluation(BaseModel):
-    """문항 채점 결과. answer.submitted Consumer가 interview_qa_logs에 저장한다.
+    """문항 채점 결과.
 
     intents·emotions는 형식만 검증한 LLM 태그(문장 번호 + category)다. 번호 → 원문 문장 매핑,
     범위 밖 번호 제거·중복 제거·개수 제한은 문장 목록을 아는 scoring 쪽
-    (app/scoring/policy.py)이 저장 직전에 한다.
+    (app/scoring/policy.py)이 결과를 만들 때 한다.
     """
 
     model_config = ConfigDict(str_strip_whitespace=True, json_schema_extra=_require_tag_fields)
@@ -177,7 +177,7 @@ class AnswerEvaluation(BaseModel):
 
 
 class ReportItem(BaseModel):
-    """종합 리포트 입력의 문항 1개 (채점이 끝난 문항만. SKIPPED 제외)."""
+    """종합 리포트 입력의 문항 1개 (채점이 끝난 문항만)."""
 
     step: int
     question_type: QuestionType
@@ -191,7 +191,7 @@ class ReportRequest(BaseModel):
     occupation: Occupation
     experience: Experience
     items: list[ReportItem] = Field(min_length=1)
-    # 문항들에 저장된 답변 태그의 분류별 문장 수 (코드가 집계). 비어 있으면 프롬프트에서 뺀다
+    # 문항들의 답변 태그를 분류별로 센 문장 수 (Core API가 집계). 비어 있으면 프롬프트에서 뺀다
     intent_counts: dict[IntentCategory, int] = Field(default_factory=dict)
     emotion_counts: dict[EmotionCategory, int] = Field(default_factory=dict)
 
@@ -206,7 +206,7 @@ class CategoryScores(BaseModel):
 
 
 class ReportResult(BaseModel):
-    """종합 리포트 LLM 결과. total_score는 LLM이 아니라 문항 점수 평균으로 코드가 계산한다."""
+    """종합 리포트 LLM 결과. 총점은 LLM이 아니라 Core API가 문항 점수로 계산한다."""
 
     model_config = ConfigDict(str_strip_whitespace=True)
 

@@ -1,6 +1,5 @@
-"""scoring.requested·report.requested 통합 테스트 (AIS-106): 실제 Kafka + Worker DB.
+"""scoring.requested·report.requested 통합 테스트: 실제 Kafka + Worker DB.
 
-- 면접 DB는 접속할 수 없는 주소다(`dead_pool`). 새 처리가 면접 DB를 건드리면 여기서 모두 실패한다.
 - LLM은 가짜지만 lifespan과 같은 우선순위 게이트(Worker DB로 조율)로 감싼다.
 - 공용 브로커를 쓰는 테스트와, 토픽이 없는 상태·재기동을 보려고 브로커를 따로 띄우는 테스트가 있다.
 """
@@ -11,16 +10,13 @@ import json
 import time
 import uuid
 from collections.abc import AsyncIterator, Callable
-from dataclasses import replace
 
 import pytest
 import pytest_asyncio
 from aiokafka import AIOKafkaProducer
-from psycopg_pool import PoolTimeout
 
 from app.consumers.runtime import KafkaRuntime, build_kafka_runtime
 from app.core.enums import Experience, Occupation
-from app.db.pool import create_pool
 from app.llm.base import (
     AnswerEvaluation,
     CategoryScores,
@@ -33,7 +29,6 @@ from app.llm.factory import wrap_with_priority
 from tests.contracts import assert_contract
 from tests.integration.conftest import SeedRow, insert_knowledge, unit_vector
 from tests.integration.kafka_support import (
-    OLD_TOPICS,
     TOPICS,
     WAIT_SECONDS,
     collect,
@@ -103,30 +98,19 @@ class ScriptedLLM:
 
 
 @contextlib.asynccontextmanager
-async def running(
-    bootstrap: str, postgres, worker_db, knowledge_repo, llm
-) -> AsyncIterator[KafkaRuntime]:
-    """면접 DB가 없는 상태로 띄운 런타임. 발행 실패를 빨리 보려고 요청 시간 제한만 1초로 둔다."""
-    dead_db = replace(postgres, host="127.0.0.1", port=1)
-    settings = dead_db.settings(
-        **worker_db.as_worker_db(),
+async def running(bootstrap: str, worker_db, knowledge_repo, llm) -> AsyncIterator[KafkaRuntime]:
+    """lifespan과 같은 조립. 발행 실패를 빨리 보려고 요청 시간 제한만 1초로 둔다."""
+    settings = worker_db.settings(
         kafka_bootstrap_servers=bootstrap,
         kafka_retry_initial_seconds=0.05,
         llm_background_delay_seconds=0,
-        db_pool_timeout_seconds=0.5,
     )
-    dead_pool = create_pool(settings)
-    await dead_pool.open(wait=False)
-    with pytest.raises(PoolTimeout):  # 정말 접속할 수 없는지 확인
-        await dead_pool.getconn(timeout=0.2)
-    gate = wrap_with_priority(llm, settings, dead_pool)
+    gate = wrap_with_priority(llm, settings)
     await gate.start()
     runtime = build_kafka_runtime(
         settings,
-        dead_pool,
         knowledge_repo,
         gate,
-        session_gate=gate,
         poll_timeout_ms=200,
         producer_factory=lambda: AIOKafkaProducer(
             bootstrap_servers=bootstrap,
@@ -141,13 +125,12 @@ async def running(
     finally:
         await runtime.stop()
         await gate.aclose()
-        await dead_pool.close()
 
 
 @pytest_asyncio.fixture(scope="module", loop_scope="session")
-async def shared(kafka_bootstrap, postgres, worker_db, knowledge_repo):
+async def shared(kafka_bootstrap, worker_db, knowledge_repo):
     llm = ScriptedLLM()
-    async with running(kafka_bootstrap, postgres, worker_db, knowledge_repo, llm) as runtime:
+    async with running(kafka_bootstrap, worker_db, knowledge_repo, llm) as runtime:
         await runtime.wait_until_consuming(WAIT_SECONDS)
         yield kafka_bootstrap, llm
 
@@ -311,8 +294,12 @@ async def test_retries_exhausted_sends_dlq_and_failed_result(shared, make_reques
     [record] = await collect(bootstrap, finished, result_of(request_id), count=1, linger=1)
     check_result(record, finished, request_id, "FAILED")
     [dlq] = await collect(bootstrap, f"{topic}.dlq", lambda r: r.value == value, count=1)
-    assert dlq.partition == partition
-    assert dict(dlq.headers)["X-Retry-Count"] == b"3"
+    assert (dlq.partition, dlq.key) == (partition, b"1024")
+    assert dict(dlq.headers) == {
+        "X-Trace-Id": b"trace-request",
+        "X-Event-Id": str(request_id).encode(),
+        "X-Retry-Count": b"3",
+    }
     assert llm.calls_for(question) == 4
 
 
@@ -331,45 +318,51 @@ async def test_invalid_request_goes_to_dlq_without_result(shared, make_request, 
     assert llm.calls_for(question) == 0
 
 
+async def test_broken_json_goes_to_dlq_without_retry(shared):
+    bootstrap, _ = shared
+    value = f'{{"broken": "{uuid.uuid4()}"'.encode()  # 닫히지 않은 JSON
+    partition = other_partition(b"1024")
+    await send_raw(bootstrap, "scoring.requested", value, "not-a-uuid", partition=partition)
+    [dlq] = await collect(bootstrap, "scoring.requested.dlq", lambda r: r.value == value, count=1)
+    assert (dlq.partition, dlq.key) == (partition, b"1024")
+    assert dict(dlq.headers)["X-Retry-Count"] == b"0"
+
+
 # --- 토픽이 없는 환경, 발행 장애, 재기동 (브로커를 따로 띄운다) -------------------------------
 
 
 @pytest.fixture
-def bare_broker(postgres) -> str:
+def bare_broker(worker_db) -> str:
     with kafka_container() as bootstrap:
         yield bootstrap
 
 
-async def test_old_consumers_work_before_new_topics_exist(
-    bare_broker, postgres, worker_db, knowledge_repo
+async def test_consumer_waits_for_its_topic_without_blocking_the_other(
+    bare_broker, worker_db, knowledge_repo
 ):
-    """새 토픽이 없어도 옛 Consumer는 처리하고, 토픽이 생기면 새 Consumer가 읽기 시작한다."""
-    await create_topics(bare_broker, OLD_TOPICS)
-    llm = ScriptedLLM()
-    async with running(bare_broker, postgres, worker_db, knowledge_repo, llm) as runtime:
-        await wait_until(lambda: len(runtime.workers) == 4, "Consumer 생성")
-        old, new = runtime.workers[:2], runtime.workers[2:]
-        await wait_until(lambda: all(w.started.is_set() for w in old), "옛 Consumer 기동")
-        for topic in ("answer.submitted", "interview.completed"):
-            await send_raw(bare_broker, topic, b"broken", uuid.uuid4())
-            assert await collect(bare_broker, f"{topic}.dlq", lambda r: True, count=1)
-        assert not any(worker.started.is_set() for worker in new)
+    """토픽이 없는 Consumer만 재연결을 반복하고 다른 Consumer는 처리한다. 생기면 읽기 시작한다."""
+    late = {name for name in TOPICS if name.startswith("report.")}
+    await create_topics(bare_broker, [name for name in TOPICS if name not in late])
+    async with running(bare_broker, worker_db, knowledge_repo, ScriptedLLM()) as runtime:
+        await wait_until(lambda: len(runtime.workers) == 2, "Consumer 생성")
+        scoring, report = runtime.workers
+        await wait_until(scoring.started.is_set, "채점 Consumer 기동")
+        request_id, _ = await send(bare_broker, scoring_request("먼저"))
+        [record] = await collect(bare_broker, "scoring.finished", result_of(request_id), count=1)
+        check_result(record, "scoring.finished", request_id, "COMPLETED")
+        assert not report.started.is_set()
 
-        await create_topics(bare_broker, [name for name in TOPICS if name not in OLD_TOPICS])
-        await wait_until(lambda: all(w.started.is_set() for w in new), "새 Consumer 기동")
-        for request, finished in (
-            (scoring_request("뒤늦게"), "scoring.finished"),
-            (report_request("뒤늦게"), "report.finished"),
-        ):
-            request_id, _ = await send(bare_broker, request)
-            [record] = await collect(bare_broker, finished, result_of(request_id), count=1)
-            check_result(record, finished, request_id, "COMPLETED")
+        await create_topics(bare_broker, sorted(late))
+        await wait_until(report.started.is_set, "리포트 Consumer 기동")
+        request_id, _ = await send(bare_broker, report_request("뒤늦게"))
+        [record] = await collect(bare_broker, "report.finished", result_of(request_id), count=1)
+        check_result(record, "report.finished", request_id, "COMPLETED")
 
 
 @pytest.mark.parametrize("status", ["COMPLETED", "FAILED"])
 @REQUESTS
 async def test_result_publish_outage_keeps_result_and_offset(
-    bare_broker, postgres, worker_db, knowledge_repo, caplog, make_request, topic, finished, status
+    bare_broker, worker_db, knowledge_repo, caplog, make_request, topic, finished, status
 ):
     """결과 토픽이 없어 발행이 계속 실패한다 → 커밋하지 않고 발행만 재시도 → 토픽이 생기면
     결과가 한 번 나가고 커밋된다. LLM을 다시 부르거나 성공을 FAILED로 바꾸지 않는다."""
@@ -379,7 +372,7 @@ async def test_result_publish_outage_keeps_result_and_offset(
     await create_topics(bare_broker, [name for name in TOPICS if name != finished])
     llm = ScriptedLLM()
 
-    async with running(bare_broker, postgres, worker_db, knowledge_repo, llm) as runtime:
+    async with running(bare_broker, worker_db, knowledge_repo, llm) as runtime:
         await runtime.wait_until_consuming(WAIT_SECONDS)
         request_id, _ = await send(bare_broker, make_request(question), partition=0)
         await wait_until(lambda: publish_failures(caplog) >= 2, "발행 실패 2회")
@@ -395,13 +388,13 @@ async def test_result_publish_outage_keeps_result_and_offset(
 
 
 async def test_shutdown_does_not_commit_and_restart_processes(
-    bare_broker, postgres, worker_db, knowledge_repo, caplog
+    bare_broker, worker_db, knowledge_repo, caplog
 ):
     """처리 중 종료, 발행을 기다리는 중 종료 모두 커밋하지 않고 빨리 끝난다. 다시 뜨면 처리한다."""
     await create_topics(bare_broker, [name for name in TOPICS if name != "scoring.finished"])
     request_id = None
     for llm in (ScriptedLLM(hold=asyncio.Event()), ScriptedLLM()):
-        async with running(bare_broker, postgres, worker_db, knowledge_repo, llm) as runtime:
+        async with running(bare_broker, worker_db, knowledge_repo, llm) as runtime:
             await runtime.wait_until_consuming(WAIT_SECONDS)
             if request_id is None:
                 request_id, _ = await send(bare_broker, scoring_request("종료"), partition=0)
@@ -414,7 +407,7 @@ async def test_shutdown_does_not_commit_and_restart_processes(
         assert await committed_offsets(bare_broker, SCORING_GROUP, "scoring.requested") == {}
 
     await create_topics(bare_broker, ["scoring.finished"])
-    async with running(bare_broker, postgres, worker_db, knowledge_repo, ScriptedLLM()):
+    async with running(bare_broker, worker_db, knowledge_repo, ScriptedLLM()):
         [record] = await collect(bare_broker, "scoring.finished", lambda r: True, count=1, linger=1)
         check_result(record, "scoring.finished", request_id, "COMPLETED")
         assert await committed_offsets(bare_broker, SCORING_GROUP, "scoring.requested") == {0: 1}

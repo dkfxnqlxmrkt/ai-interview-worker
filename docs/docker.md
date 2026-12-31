@@ -45,9 +45,9 @@ docker build -t ai-interview-worker:local .
 
 | 키 | 컨테이너에서 |
 | --- | --- |
-| `DB_PASSWORD` | 필수 |
-| `DB_HOST` `DB_PORT` `DB_NAME` `DB_USER` | 기본값이 `localhost`라 컨테이너에서는 DB 주소를 넣어야 한다(infra compose 네트워크에서는 `postgres`) |
-| `WORKER_DB_NAME` `WORKER_DB_USER` `WORKER_DB_PASSWORD` | Worker 전용 DB. `WORKER_DB_NAME`이 없으면 `DB_*`만 쓴다. 주소는 `DB_HOST`·`DB_PORT`를 함께 쓰므로 다를 때만 `WORKER_DB_HOST`·`WORKER_DB_PORT`를 넣는다 |
+| `WORKER_DB_PASSWORD` | 필수. 없으면 `DB_PASSWORD`를 쓴다 |
+| `WORKER_DB_HOST` `WORKER_DB_PORT` | 없으면 `DB_HOST`·`DB_PORT`를 쓴다. 기본값이 `localhost`라 컨테이너에서는 둘 중 하나로 DB 주소를 넣어야 한다(infra compose 네트워크에서는 `postgres`) |
+| `WORKER_DB_NAME` `WORKER_DB_USER` | 기본값 `ai_interview_worker`. `DB_NAME`·`DB_USER`는 읽지 않는다 |
 | `KAFKA_BOOTSTRAP_SERVERS` | 브로커 주소(infra compose 네트워크에서는 `kafka:29092`). Kafka 없이 질문 API만 띄우려면 `KAFKA_CONSUMERS_ENABLED=false` |
 | `LLM_PROVIDER` `OLLAMA_BASE_URL` `LLM_MODEL` | Ollama 주소. Ollama 없이 띄우려면 `LLM_PROVIDER=fake` |
 
@@ -60,18 +60,18 @@ alembic upgrade head             # 적용. 이미 최신이면 할 일 없이 0�
 alembic current --check-heads    # 이 이미지의 최신 버전까지 적용됐으면 0, 아니면 0이 아닌 값
 ```
 
-- 필요한 환경변수는 앱과 같다. `WORKER_DB_NAME`이 없으면 거부한다. 쓰지 않더라도 `DB_PASSWORD`는 있어야 한다(앱과 같은 설정을 읽는다).
+- 필요한 환경변수는 앱의 DB 설정과 같다. `WORKER_DB_NAME`에 면접 DB(`ai_interview`)를 넣으면 접속하기 전에 거부한다.
 - 여러 곳에서 동시에 실행해도 안전하다. advisory lock으로 한 곳만 적용하고 나머지는 기다렸다가 할 일 없이 끝난다. `current`도 진행 중인 적용이 끝날 때까지 기다린다.
 - 비루트·읽기 전용 파일시스템에서 돈다. 메모리는 최대 약 73MiB(torch·임베딩 모델을 불러오지 않는다), DB 연결은 1개다.
-- 전환 순서: 마이그레이션 → 지식 데이터 복사(번호·시퀀스 값 그대로) → 앱에 `WORKER_DB_NAME` 설정. 복사 전에 켜면 지식이 비어 질문 API가 503이 된다. 되돌릴 때는 `WORKER_DB_NAME`만 뺀다.
-- 켜거나 빼는 롤링 배포 중에는 옛 Pod와 새 Pod가 서로 다른 DB에서 조율하므로 채점이 잠시 겹칠 수 있다. 배포가 끝나면 풀린다.
+- 새 환경에서는 마이그레이션 → 지식 데이터 적재 → 앱 순서다. 지식이 비어 있으면 질문 API가 503이 된다.
+- 전용 DB만 쓰는 이미지(AIS-107)부터는 설정을 빼서 면접 DB로 되돌릴 수 없다. 되돌리려면 예전 이미지를 배포한다.
 - 이미지를 예전 버전으로 되돌리면 그 이미지에 없는 버전이 DB에 있을 수 있다. 이때는 `current --check-heads`와 `upgrade head`가 실패한다. 첫 버전(`0001`)만 있는 지금은 생기지 않는다.
 
 infra Kafka에는 리스너가 둘 있다: 호스트용 `localhost:9092`, compose 네트워크 컨테이너용 `kafka:29092`(AIS-55). 컨테이너로 띄운 worker는 `kafka:29092`를 쓴다.
 
 ### infra compose `app` 프로필 (기본)
 
-infra 레포에서 띄운다. compose가 이 레포를 빌드한다. infra `.env`를 `env_file`로 넘기지 않고 필요한 값만 `environment`로 준다(`DB_HOST=postgres`, `KAFKA_BOOTSTRAP_SERVERS=kafka:29092` 등). DB는 관리자 권한이 없는 `ai_interview_app` 계정으로 붙고, 비밀번호는 `INTERVIEW_DB_PASSWORD`(없으면 `DB_PASSWORD`)다. LLM 등 선택 설정은 셸 변수나 `.env`에 값이 있을 때만 넘어간다. `.env`로 바꿀 새 설정은 compose에도 키를 추가해야 한다. 명령·서비스 구성의 원본은 infra `CLAUDE.md`와 `docker-compose.yml`이다.
+infra 레포에서 띄운다. compose가 이 레포를 빌드한다. infra `.env`를 `env_file`로 넘기지 않고 필요한 값만 `environment`로 준다(`DB_HOST=postgres`, `KAFKA_BOOTSTRAP_SERVERS=kafka:29092` 등). DB는 관리자 권한이 없는 `ai_interview_worker` 계정으로 전용 DB에 붙는다. LLM 등 선택 설정은 셸 변수나 `.env`에 값이 있을 때만 넘어간다. `.env`로 바꿀 새 설정은 compose에도 키를 추가해야 한다. 명령·서비스 구성의 원본은 infra `CLAUDE.md`와 `docker-compose.yml`이다.
 
 ```bash
 cd ../ai-interview-infra
@@ -85,13 +85,12 @@ docker compose --profile app ps                                 # healthy 확인
 
 ### 단독 `docker run`
 
-이 레포에서 만든 이미지를 infra compose 네트워크(`ai-interview-infra_default`, infra postgres·kafka가 떠 있어야 한다)에 붙인다. 비밀값은 infra `.env`를 `--env-file`로 넘긴다(Docker가 읽으며 이미지에는 들어가지 않는다). `-e`로 준 값이 `--env-file` 값보다 우선한다. `.env`의 `DB_USER`는 관리자 계정이라 compose처럼 `-e DB_USER=ai_interview_app`으로 덮어쓴다(이 계정은 infra의 `interview-db-init`이 만든다). `INTERVIEW_DB_PASSWORD`를 따로 두었으면 `-e DB_PASSWORD=...`로 그 값을 준다. `--env-file`은 다른 서비스의 비밀값(`JWT_PRIVATE_KEY` 등)까지 컨테이너에 넣으므로 로컬 확인에만 쓴다.
+이 레포에서 만든 이미지를 infra compose 네트워크(`ai-interview-infra_default`, infra postgres·kafka가 떠 있어야 한다)에 붙인다. 비밀값은 infra `.env`를 `--env-file`로 넘긴다(Docker가 읽으며 이미지에는 들어가지 않는다). `-e`로 준 값이 `--env-file` 값보다 우선한다. 전용 DB와 `ai_interview_worker` 계정은 infra가 미리 만든다. 비밀번호는 `.env`의 `WORKER_DB_PASSWORD`, 없으면 `DB_PASSWORD`를 쓴다. `--env-file`은 다른 서비스의 비밀값(`JWT_PRIVATE_KEY` 등)까지 컨테이너에 넣으므로 로컬 확인에만 쓴다.
 
 ```bash
 docker run --rm --network ai-interview-infra_default -p 8000:8000 \
   --env-file ../ai-interview-infra/.env \
   -e DB_HOST=postgres -e KAFKA_BOOTSTRAP_SERVERS=kafka:29092 \
-  -e DB_USER=ai_interview_app \
   -e LLM_PROVIDER=fake \
   ai-interview-worker:local
 ```

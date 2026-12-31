@@ -5,23 +5,15 @@
 
 import asyncio
 import logging
-import uuid
-from decimal import Decimal
 
 import pytest
 
-from app.consumers.events import InterviewCompletedPayload
 from app.consumers.retry import RetryPolicy
-from app.consumers.runtime import build_kafka_runtime
 from app.core.config import Settings
 from app.core.deadline import (
-    Reservation,
     bind_processing_deadline,
-    bind_reservation,
     get_processing_deadline,
-    get_reservation,
 )
-from app.db.interview_repository import QaLogRow, SessionRow
 from app.llm.base import (
     AnswerEvaluation,
     AnswerEvaluationRequest,
@@ -32,20 +24,15 @@ from app.llm.base import (
 from app.llm.factory import create_llm_adapter, wrap_with_priority
 from app.llm.fake import FakeLLMAdapter
 from app.llm.priority import DEFAULT_MAX_PREEMPTIONS, PriorityLLMAdapter
-from app.scoring.answer_service import AnswerScoringService
-from app.scoring.report_service import ReportService
-from app.scoring.results import Outcome
-from tests.fakes import FakeRepository
 from tests.unit.test_consumers_flow import (
     FakeClock,
     FakeProducer,
-    FakeReportService,
+    FakeReportHandler,
     Record,
-    completed_value,
     report_processor,
+    report_value,
 )
 from tests.unit.test_llm_priority import EVALUATION, FOLLOW_UP, REPORT, FakeTime, GatedLLM, settle
-from tests.unit.test_llm_session_gate import SESSION, STEP, ScoringRepo, _answer_payload
 
 
 class PreemptibleLLM(GatedLLM):
@@ -345,38 +332,6 @@ def test_settings_and_factory():
     assert wrap_with_priority(create_llm_adapter(fake), fake)._max_preemptions == 0
 
 
-async def test_answer_service_preempted_scoring_is_saved_without_retry():
-    """answer.submitted 경로: 채점이 선점돼도 process()는 예외 없이 PROCESSED(재시도·DLQ 없음)."""
-    time_ = FakeTime()
-    inner = PreemptibleLLM()
-    adapter = PriorityLLMAdapter(
-        inner,
-        background_concurrency=1,
-        background_delay_seconds=3.0,
-        background_quiet_seconds=5.0,
-        session_wait_seconds=30.0,
-        clock=time_.clock,
-        sleep=time_.sleep,
-    )
-    repo = ScoringRepo()
-    service = AnswerScoringService(repo, FakeRepository([]), adapter, session_gate=adapter)
-
-    adapter.note_question_served(SESSION, STEP + 1)  # 다음 질문 응답이 이미 끝남
-    task = asyncio.create_task(service.process(uuid.uuid4(), _answer_payload()))
-    await settle()
-    assert inner.started == ["evaluate"]
-
-    # 다른 세션의 꼬리질문이 채점 도중 들어온다
-    await follow_up_round(adapter, inner, time_)
-    assert inner.cancelled == ["evaluate"]
-    await time_.advance(5)
-    inner.background_gate.set()
-    result = await task
-
-    assert result.outcome == Outcome.PROCESSED
-    assert repo.saved is not None
-
-
 # --- 처리 예산(데드라인) 기반 선점 -------------------------------------------------------
 
 
@@ -495,76 +450,6 @@ async def run_against_follow_up_storm(adapter, time_: FakeTime, work, limit: int
 
 
 BUDGET = 480.0
-RACE_GUARD_WAIT = 60.0  # report_service 레이스 가드 최대 대기 (REPORT_PENDING_WAIT_SECONDS)
-
-
-EVALUATION_TIMEOUT = 60.0
-REPORT_TIMEOUT = 120.0
-
-
-async def report_worker_path(adapter, time_: FakeTime, items: int):
-    """리포트 워커 경로(레이스 가드 → 문항 직접 채점 → 리포트). 예약 시간은 ReportService와 같게."""
-    await time_.sleep(RACE_GUARD_WAIT)
-    for index in range(items):
-        remaining = items - index - 1
-        reserved = remaining * EVALUATION_TIMEOUT + REPORT_TIMEOUT
-        with bind_reservation(reserved, calls=remaining + 1):
-            await adapter.evaluate_answer(EVALUATION)
-    with bind_reservation(0.0, calls=0):
-        return await adapter.generate_report(REPORT)
-
-
-async def worst_case_finish(items: int, max_preemptions: int) -> tuple[float, int]:
-    """최악 조건(모든 호출이 타임아웃만큼, background마다 꼬리질문)에서 끝난 시각과 선점 횟수."""
-    time_ = FakeTime()
-    inner = TimedLLM(time_, evaluate=EVALUATION_TIMEOUT, report=REPORT_TIMEOUT)
-    adapter = make(inner, time_, delay=3.0, quiet=5.0, max_preemptions=max_preemptions)
-    with bind_processing_deadline(time_.now + BUDGET):
-        work = asyncio.create_task(report_worker_path(adapter, time_, items))
-    finished_at = await run_against_follow_up_storm(adapter, time_, work)
-    assert isinstance(work.result(), ReportResult)
-    return finished_at, len(inner.cancelled)
-
-
-@pytest.mark.parametrize("items", [2, 4])
-async def test_preemption_never_pushes_report_worker_over_budget(items):
-    """선점 없이 예산 안에 끝나는 문항 수면, 횟수 상한을 사실상 없애도(1000) 예산 안에 끝난다.
-
-    보장 범위는 "선점 때문에 예산을 넘지 않는다"이다. 선점 없이도 최악 조건에서 넘는 문항 수
-    (기본 설정 5문항 이상)는 기존 한계다.
-    """
-    baseline, _ = await worst_case_finish(items, max_preemptions=0)
-    assert baseline <= BUDGET  # 전제: 선점 없이 예산 안
-
-    finished_at, preempted = await worst_case_finish(items, max_preemptions=1000)
-    assert finished_at <= BUDGET
-    if items == 2:
-        assert preempted > 3  # 횟수 상한이 아니라 데드라인·예약 시간이 선점을 멈췄다
-
-
-async def test_reserved_time_blocks_preemption_and_is_logged_once(caplog):
-    time_ = FakeTime()
-    inner = PreemptibleLLM()
-    adapter = make(inner, time_)
-
-    # make(): delay 0 → 호출당 대기 상한 0 + 60 = 60s. 예약 = 120 + 1 × 60 = 180s
-    with bind_processing_deadline(time_.now + 300), bind_reservation(120, calls=1):
-        evaluation = asyncio.create_task(adapter.evaluate_answer(EVALUATION))
-    await settle()
-    # 남은 예산 300s만 보면 선점 가능(>= 136s)하지만, 예약 180s를 빼면 120s < 136s
-    with caplog.at_level(logging.INFO, logger="app.llm.priority"):
-        await follow_up_round(adapter, inner, time_)
-        await follow_up_round(adapter, inner, time_)
-    assert inner.cancelled == []
-    skipped = [r for r in caplog.records if hasattr(r, "llmReservedMs")]
-    assert len(skipped) == 1
-    assert skipped[0].levelno == logging.INFO
-    assert skipped[0].llmRemainingBudgetMs == 300000
-    assert skipped[0].llmReservedMs == 180000
-    assert skipped[0].llmReservedCalls == 1
-    assert skipped[0].llmRerunCostMs == 136000
-    inner.background_gate.set()
-    await evaluation
 
 
 async def test_deadline_check_bounds_single_call_even_without_count_cap(caplog):
@@ -602,154 +487,36 @@ async def test_without_deadline_only_count_cap_applies():
 # --- MessageProcessor가 처리 데드라인을 바인딩한다 -----------------------------------------
 
 
-class DeadlineRecordingService(FakeReportService):
+class DeadlineRecordingHandler(FakeReportHandler):
     def __init__(self, events: list) -> None:
         super().__init__(events)
         self.deadlines: list[float | None] = []
 
-    async def process(self, event_id, payload):
+    async def handle(self, envelope):
         self.deadlines.append(get_processing_deadline())
-        return await super().process(event_id, payload)
+        return await super().handle(envelope)
 
 
 async def test_processor_binds_processing_deadline_and_restores():
     events: list = []
-    service = DeadlineRecordingService(events)
+    handler = DeadlineRecordingHandler(events)
     clock = FakeClock()
     clock.now = 100.0
     processor = report_processor(
-        service,
+        handler,
         FakeProducer(events),
         sleep=clock.sleep,
         clock=clock,
         budget_seconds=BUDGET,
         policy=RetryPolicy(),
     )
-    await processor.process(Record(completed_value()))
-    assert service.deadlines == [100.0 + BUDGET]  # 첫 시도 시작 + 예산
+    await processor.process(Record(report_value()))
+    assert handler.deadlines == [100.0 + BUDGET]  # 첫 시도 시작 + 예산
     assert get_processing_deadline() is None
 
 
 async def test_processor_without_budget_binds_no_deadline():
     events: list = []
-    service = DeadlineRecordingService(events)
-    await report_processor(service, FakeProducer(events)).process(Record(completed_value()))
-    assert service.deadlines == [None]
-
-
-# --- ReportService가 예약 시간을 바인딩한다 ------------------------------------------------
-
-
-class ReservationRecordingLLM:
-    """채점·리포트 호출 시점의 예약 시간을 기록한다."""
-
-    def __init__(self) -> None:
-        self.reserved: list[tuple[str, float, int]] = []
-
-    async def evaluate_answer(self, request):
-        reservation = get_reservation()
-        self.reserved.append(("evaluate", reservation.seconds, reservation.calls))
-        return AnswerEvaluation(score=70, feedback="f", summary="s", intents=[], emotions=[])
-
-    async def generate_report(self, request):
-        reservation = get_reservation()
-        self.reserved.append(("report", reservation.seconds, reservation.calls))
-        return await FakeLLMAdapter().generate_report(request)
-
-
-class DirectScoringRepo(ScoringRepo):
-    """FAILED 문항 n개 → 직접 채점 후 COMPLETED로 읽히는 리포트 워커용 가짜 저장소."""
-
-    def __init__(self, items: int) -> None:
-        super().__init__()
-        self.items = items
-        self.scored: set[int] = set()
-
-    async def list_session_qa_logs(self, session_id):
-        return [
-            QaLogRow(
-                idx=idx,
-                session_idx=session_id,
-                step=idx,
-                question_type="MAIN",
-                question_text="질문",
-                answer_text="답변입니다.",
-                score=Decimal("70") if idx in self.scored else None,
-                ai_feedback="f" if idx in self.scored else None,
-                analysis_status="COMPLETED" if idx in self.scored else "FAILED",
-            )
-            for idx in range(1, self.items + 1)
-        ]
-
-    async def save_analysis(self, conn, qa_log_id, values):
-        self.scored.add(qa_log_id)
-        return True
-
-
-async def test_report_service_binds_reserved_seconds_per_call():
-    llm = ReservationRecordingLLM()
-    service = ReportService(
-        DirectScoringRepo(3),
-        FakeRepository([]),
-        llm,
-        pending_wait_seconds=0,
-        evaluation_timeout_seconds=50,
-        report_timeout_seconds=100,
-    )
-    session = SessionRow(idx=SESSION, user_idx=1, occupation="ICT", experience="NEW", status="X")
-    payload = InterviewCompletedPayload(
-        session_id=SESSION, user_id=1, occupation="ICT", experience="NEW", total_questions=3
-    )
-    await service._build_report(session, payload, {})
-
-    # (이 호출 뒤에 남은 문항 수) × 채점 타임아웃 + 리포트 타임아웃, 리포트는 0
-    # (이 호출 뒤에 남은 문항 수) × 채점 타임아웃 + 리포트 타임아웃, 뒤 호출 수(남은 문항 + 리포트)
-    assert llm.reserved == [
-        ("evaluate", 2 * 50 + 100, 3),
-        ("evaluate", 1 * 50 + 100, 2),
-        ("evaluate", 0 * 50 + 100, 1),
-        ("report", 0.0, 0),
-    ]
-    assert get_reservation() == Reservation()  # 블록 밖에서는 복원된다
-
-
-def test_build_kafka_runtime_passes_llm_timeouts_to_report_service():
-    settings = Settings(llm_evaluation_timeout_seconds=45, llm_report_timeout_seconds=90)
-    runtime = build_kafka_runtime(
-        settings, pool=None, knowledge=FakeRepository([]), llm=FakeLLMAdapter()
-    )
-    report_service = runtime._report_service
-    assert report_service._evaluation_timeout == 45
-    assert report_service._report_timeout == 90
-
-
-async def test_no_reservation_paths_keep_previous_preemption_behavior():
-    """answer.submitted 채점(바인딩 없음)·리포트 생성(0, 0)은 예약이 0이라 남은 예산만 본다."""
-    for bind in (None, (0.0, 0)):
-        time_ = FakeTime()
-        inner = PreemptibleLLM()
-        adapter = make(inner, time_, delay=3.0)
-        with bind_processing_deadline(time_.now + 136):
-            if bind is None:
-                task = asyncio.create_task(adapter.evaluate_answer(EVALUATION))
-            else:
-                with bind_reservation(*bind):
-                    task = asyncio.create_task(adapter.evaluate_answer(EVALUATION))
-        await settle()
-        assert adapter._background_runs == set()  # 아직 delay 대기 중
-        await time_.advance(3)
-        (run,) = adapter._background_runs
-        assert (run.reserved, run.reserved_calls) == (0.0, 0)
-        # 남은 예산 133s < 재실행 비용 136s → 선점하지 않는다 (예약 없이 예산만으로 판단)
-        await follow_up_round(adapter, inner, time_)
-        assert inner.cancelled == []
-        inner.background_gate.set()
-        await task
-
-
-async def test_answer_service_scoring_has_no_reservation():
-    """answer_service는 예약을 바인딩하지 않는다(호출 1건)."""
-    llm = ReservationRecordingLLM()
-    service = AnswerScoringService(ScoringRepo(), FakeRepository([]), llm)
-    await service.process(uuid.uuid4(), _answer_payload())
-    assert llm.reserved == [("evaluate", 0.0, 0)]
+    handler = DeadlineRecordingHandler(events)
+    await report_processor(handler, FakeProducer(events)).process(Record(report_value()))
+    assert handler.deadlines == [None]

@@ -11,7 +11,8 @@ from pydantic import ValidationError
 
 from app.core.config import ENV_FILES, Settings
 
-_ENV_KEYS = ("DB_NAME", "DB_USER", "DB_PASSWORD", "LLM_MODEL", "JWT_SECRET")
+_DB_KEYS = ("DB_NAME", "DB_USER", "DB_PASSWORD", "DB_HOST", "DB_PORT")
+_ENV_KEYS = (*_DB_KEYS, *(f"WORKER_{key}" for key in _DB_KEYS), "LLM_MODEL", "JWT_SECRET")
 
 
 def test_default_follow_up_llm_timeout_is_11s_within_request_deadline():
@@ -58,27 +59,25 @@ def test_tests_do_not_read_env_files_by_default():
 def test_infra_env_alone_is_enough_and_unknown_keys_are_ignored(env_dirs: tuple[Path, Path]):
     infra, _ = env_dirs
     (infra / ".env").write_text(
-        "DB_NAME=infra_db\nDB_USER=infra_user\nDB_PASSWORD=infra-pw\n"
+        "DB_NAME=ai_interview\nDB_USER=infra_user\nDB_PASSWORD=infra-pw\n"
         "JWT_SECRET=backend-only\nGOOGLE_CLIENT_ID=backend-only\n",
         encoding="utf-8",
     )
     settings = Settings(_env_file=ENV_FILES)
-    assert settings.db_name == "infra_db"
-    assert settings.db_user == "infra_user"
-    assert settings.db_password.get_secret_value() == "infra-pw"
+    assert settings.worker_db_password.get_secret_value() == "infra-pw"
     assert not hasattr(settings, "jwt_secret")
 
 
 def test_repo_env_overrides_infra_env(env_dirs: tuple[Path, Path]):
     infra, repo = env_dirs
     (infra / ".env").write_text(
-        "DB_NAME=infra_db\nDB_PASSWORD=infra-pw\nLLM_MODEL=infra-model\n", encoding="utf-8"
+        "WORKER_DB_NAME=infra_db\nDB_PASSWORD=infra-pw\nLLM_MODEL=infra-model\n", encoding="utf-8"
     )
     (repo / ".env").write_text("LLM_MODEL=repo-model\n", encoding="utf-8")
     settings = Settings(_env_file=ENV_FILES)
     assert settings.llm_model == "repo-model"
-    assert settings.db_name == "infra_db"
-    assert settings.db_password.get_secret_value() == "infra-pw"
+    assert settings.worker_db_name == "infra_db"
+    assert settings.worker_db_password.get_secret_value() == "infra-pw"
 
 
 def test_environment_variable_overrides_both_env_files(
@@ -91,7 +90,7 @@ def test_environment_variable_overrides_both_env_files(
     monkeypatch.setenv("DB_PASSWORD", "env-pw")
     settings = Settings(_env_file=ENV_FILES)
     assert settings.llm_model == "env-model"
-    assert settings.db_password.get_secret_value() == "env-pw"
+    assert settings.worker_db_password.get_secret_value() == "env-pw"
 
 
 def test_missing_env_files_fall_back_to_environment(
@@ -99,76 +98,77 @@ def test_missing_env_files_fall_back_to_environment(
 ):
     monkeypatch.setenv("DB_PASSWORD", "env-pw")
     settings = Settings(_env_file=ENV_FILES)
-    assert settings.db_password.get_secret_value() == "env-pw"
-    assert settings.db_name == "ai_interview"
+    assert settings.worker_db_password.get_secret_value() == "env-pw"
+    assert settings.worker_db_name == "ai_interview_worker"
 
 
-def test_missing_env_files_and_password_fail_fast(env_dirs: tuple[Path, Path]):
-    with pytest.raises(ValidationError, match="db_password"):
-        Settings(_env_file=ENV_FILES)
-
-
-# --- Worker DB 접속 규칙 (AIS-105) ---------------------------------------------------
+# --- DB 접속 규칙 ------------------------------------------------------------------------
 
 
 def _db(settings: Settings) -> tuple:
-    db = settings.for_worker_db()
-    return (db.db_name, db.db_user, db.db_password.get_secret_value(), db.db_host, db.db_port)
+    return (
+        settings.worker_db_name,
+        settings.worker_db_user,
+        settings.worker_db_password.get_secret_value(),
+        settings.worker_db_host,
+        settings.worker_db_port,
+    )
 
 
-INTERVIEW_DB = {
-    "DB_NAME": "interview",
+# DB_NAME·DB_USER는 다른 서비스 것이라 읽지 않는다. 나머지는 WORKER_DB_*가 없을 때만 쓴다
+SHARED_DB = {
+    "DB_NAME": "ai_interview",
     "DB_USER": "app",
     "DB_PASSWORD": "pw",
     "DB_HOST": "pg",
     "DB_PORT": "5433",
 }
+WORKER_DB = {
+    "WORKER_DB_NAME": "worker",
+    "WORKER_DB_USER": "w",
+    "WORKER_DB_PASSWORD": "wpw",
+    "WORKER_DB_HOST": "wpg",
+    "WORKER_DB_PORT": "6000",
+}
+DEFAULT_NAME = "ai_interview_worker"
 
 
 @pytest.mark.parametrize(
-    ("worker_env", "expected"),
+    ("env", "expected"),
     [
-        ({}, ("interview", "app", "pw", "pg", 5433)),
-        # 이름이 없으면(빈 값 포함) 나머지 WORKER_DB_*는 무시한다
+        ({"WORKER_DB_PASSWORD": "wpw"}, (DEFAULT_NAME, DEFAULT_NAME, "wpw", "localhost", 5432)),
+        (SHARED_DB, (DEFAULT_NAME, DEFAULT_NAME, "pw", "pg", 5433)),
+        (WORKER_DB, ("worker", "w", "wpw", "wpg", 6000)),
+        ({**SHARED_DB, **WORKER_DB}, ("worker", "w", "wpw", "wpg", 6000)),
+        # 빈 값은 없는 것과 같다
         (
-            {"WORKER_DB_NAME": "", "WORKER_DB_USER": "w", "WORKER_DB_HOST": "other"},
-            ("interview", "app", "pw", "pg", 5433),
-        ),
-        ({"WORKER_DB_NAME": "worker"}, ("worker", "ai_interview_worker", "pw", "pg", 5433)),
-        (
-            {
-                "WORKER_DB_NAME": "worker",
-                "WORKER_DB_USER": "",
-                "WORKER_DB_PASSWORD": "",
-                "WORKER_DB_HOST": "",
-                "WORKER_DB_PORT": "",
-            },
-            ("worker", "ai_interview_worker", "pw", "pg", 5433),
+            {**SHARED_DB, **dict.fromkeys(WORKER_DB, "")},
+            (DEFAULT_NAME, DEFAULT_NAME, "pw", "pg", 5433),
         ),
         (
-            {
-                "WORKER_DB_NAME": "worker",
-                "WORKER_DB_USER": "w",
-                "WORKER_DB_PASSWORD": "wpw",
-                "WORKER_DB_HOST": "wpg",
-                "WORKER_DB_PORT": "6000",
-            },
-            ("worker", "w", "wpw", "wpg", 6000),
+            {"WORKER_DB_PASSWORD": "wpw", "DB_PASSWORD": "", "DB_HOST": "", "DB_PORT": ""},
+            (DEFAULT_NAME, DEFAULT_NAME, "wpw", "localhost", 5432),
         ),
     ],
+    ids=["defaults", "shared", "worker", "worker-first", "empty-worker", "empty-shared"],
 )
-def test_worker_db_connection_rules(monkeypatch: pytest.MonkeyPatch, worker_env, expected):
-    for key, value in {**INTERVIEW_DB, **worker_env}.items():
+def test_db_connection_rules(env_dirs, monkeypatch: pytest.MonkeyPatch, env, expected):
+    for key, value in env.items():
         monkeypatch.setenv(key, value)
-    settings = Settings()
-    assert _db(settings) == expected
-    assert _db(settings.for_worker_db()) == expected  # 두 번 바꿔도 같다
-    assert (settings.db_name, settings.db_user) == ("interview", "app")  # 원래 설정은 그대로
+    assert _db(Settings()) == expected
 
 
-def test_validation_error_does_not_show_values(monkeypatch: pytest.MonkeyPatch):
-    monkeypatch.delenv("DB_PASSWORD", raising=False)
+@pytest.mark.parametrize("env", [{}, {"DB_PASSWORD": "", "WORKER_DB_PASSWORD": ""}])
+def test_db_password_is_required(env_dirs, monkeypatch: pytest.MonkeyPatch, env):
+    for key, value in env.items():
+        monkeypatch.setenv(key, value)
+    with pytest.raises(ValidationError, match="WORKER_DB_PASSWORD"):
+        Settings()
+
+
+def test_interview_db_is_rejected_without_showing_values(env_dirs, monkeypatch):
+    monkeypatch.setenv("WORKER_DB_NAME", "ai_interview")
     monkeypatch.setenv("WORKER_DB_PASSWORD", "worker-secret")
-    with pytest.raises(ValidationError) as error:
+    with pytest.raises(ValidationError, match="WORKER_DB_NAME") as error:
         Settings()
     assert "worker-secret" not in str(error.value)

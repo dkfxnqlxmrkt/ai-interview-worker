@@ -1,12 +1,10 @@
-"""Kafka 런타임: Producer → 핸들러·프로세서 → Consumer 4개를 백그라운드로 띄우고 정리한다.
+"""Kafka 런타임: Producer → 핸들러·프로세서 → Consumer 2개를 백그라운드로 띄우고 정리한다.
 
 - `start()`는 기다리지 않는다. 백그라운드 태스크가 Producer 기동(실패하면 백오프 재시도) 뒤
   Consumer를 띄운다. Kafka 장애가 앱 기동·질문 API(동기 경로)를 막지 않는다.
 - `stop()`: Consumer 정지(진행 중 처리는 취소, 오프셋 미커밋) → Producer 정지.
-- Consumer Group: `ai-answer-analyzer` ← `answer.submitted`,
-  `ai-report-generator` ← `interview.completed`. processed_events에도 같은 이름을 쓴다.
-  새 흐름(AIS-106)은 `ai-scoring-worker` ← `scoring.requested`,
-  `ai-report-worker` ← `report.requested`. Core API가 켜기 전에는 요청이 오지 않는다.
+- Consumer Group: `ai-scoring-worker` ← `scoring.requested`,
+  `ai-report-worker` ← `report.requested`.
 - Consumer끼리는 독립이다. 토픽이 아직 없는 Consumer만 기동에 실패해 백오프로 재연결하고,
   토픽이 생기면 읽기 시작한다.
 """
@@ -18,11 +16,7 @@ import math
 import time
 from collections.abc import Callable
 
-from psycopg_pool import AsyncConnectionPool
-
 from app.consumers.handlers import (
-    AnswerSubmittedHandler,
-    InterviewCompletedHandler,
     ReportRequestedHandler,
     ScoringRequestedHandler,
 )
@@ -44,12 +38,8 @@ from app.consumers.runner import (
     create_consumer,
 )
 from app.core.config import Settings
-from app.db.interview_repository import PgInterviewRepository
 from app.llm.base import LLMAdapter
-from app.llm.priority import SessionGate
 from app.rag.base import KnowledgeRepository
-from app.scoring.answer_service import AnswerScoringService
-from app.scoring.report_service import ReportService
 from app.scoring.request_service import RequestService
 
 logger = logging.getLogger(__name__)
@@ -74,11 +64,7 @@ class KafkaRuntime:
     def __init__(
         self,
         *,
-        answer_service: AnswerScoringService,
-        report_service: ReportService,
         request_service: RequestService,
-        answer_group: str,
-        report_group: str,
         retry_policy: RetryPolicy,
         producer_factory: ProducerFactory,
         message_budget_seconds: float = math.inf,
@@ -90,11 +76,7 @@ class KafkaRuntime:
         sleep: Sleep = asyncio.sleep,
         retry_sleep: Sleep = asyncio.sleep,
     ) -> None:
-        self._answer_service = answer_service
-        self._report_service = report_service
         self._request_service = request_service
-        self._answer_group = answer_group
-        self._report_group = report_group
         self._policy = retry_policy
         self._budget = message_budget_seconds
         self._producer_factory = producer_factory
@@ -173,8 +155,6 @@ class KafkaRuntime:
 
     def _build_workers(self, publisher: EventPublisher) -> list[ConsumerWorker]:
         handlers = [
-            (self._answer_group, AnswerSubmittedHandler(self._answer_service)),
-            (self._report_group, InterviewCompletedHandler(self._report_service, publisher)),
             (SCORING_REQUEST_GROUP, ScoringRequestedHandler(self._request_service)),
             (REPORT_REQUEST_GROUP, ReportRequestedHandler(self._request_service)),
         ]
@@ -207,39 +187,17 @@ async def _stop_producer(producer: KafkaProducerLike) -> None:
 
 def build_kafka_runtime(
     settings: Settings,
-    pool: AsyncConnectionPool,
     knowledge: KnowledgeRepository,
     llm: LLMAdapter,
     *,
     producer_factory: ProducerFactory | None = None,
     consumer_factory: ConsumerFactory | None = None,
     poll_timeout_ms: int = DEFAULT_POLL_TIMEOUT_MS,
-    session_gate: SessionGate | None = None,
 ) -> KafkaRuntime:
-    """`pool`은 면접 DB, `knowledge`는 채점 때 모범 답안을 읽을 지식 저장소(Worker DB)다.
-    `session_gate`는 lifespan이 `llm`과 같은 `PriorityLLMAdapter`를 넘긴다.
-    없으면 답변 채점도 세션 대기 없이 기존 delay 경로를 탄다."""
-    repository = PgInterviewRepository(pool)
-    answer_group = settings.kafka_answer_consumer_group
-    report_group = settings.kafka_report_consumer_group
+    """`knowledge`는 채점 때 모범 답안을 읽을 지식 저장소, `llm`은 lifespan이 질문 서비스와
+    함께 쓰는 `PriorityLLMAdapter`다."""
     return KafkaRuntime(
-        answer_service=AnswerScoringService(
-            repository, knowledge, llm, consumer_group=answer_group, session_gate=session_gate
-        ),
-        report_service=ReportService(
-            repository,
-            knowledge,
-            llm,
-            consumer_group=report_group,
-            pending_wait_seconds=settings.report_pending_wait_seconds,
-            pending_poll_seconds=settings.report_pending_poll_seconds,
-            session_gate=session_gate,
-            evaluation_timeout_seconds=settings.llm_evaluation_timeout_seconds,
-            report_timeout_seconds=settings.llm_report_timeout_seconds,
-        ),
-        request_service=RequestService(knowledge, llm, session_gate=session_gate),
-        answer_group=answer_group,
-        report_group=report_group,
+        request_service=RequestService(knowledge, llm),
         retry_policy=retry_policy_from(settings),
         message_budget_seconds=settings.kafka_message_budget_seconds,
         producer_factory=producer_factory or (lambda: create_producer(settings)),

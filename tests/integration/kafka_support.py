@@ -1,11 +1,10 @@
-"""Kafka 통합 테스트 공용 도구: 브로커 컨테이너, 토픽 생성, 메시지 작성·수집, DB 조회.
+"""Kafka 통합 테스트 공용 도구: 브로커 컨테이너, 토픽 생성, 메시지 작성·수집.
 
 - 브로커는 `apache/kafka:3.8.0`(KRaft 단일 노드), 자동 토픽 생성은 끈다.
   토픽은 Core API처럼 테스트가 3파티션으로 만든다(Worker가 자동 생성에 기대지 않는지 확인).
-- 토픽을 여러 테스트·모듈이 공유하므로 출력은 sessionId·값으로 골라 본다.
+- 토픽을 여러 테스트·모듈이 공유하므로 출력은 요청 번호·값으로 골라 본다.
 """
 
-import asyncio
 import contextlib
 import json
 import socket
@@ -14,7 +13,6 @@ import uuid
 from collections.abc import Callable, Iterator, Sequence
 from datetime import datetime
 
-import psycopg
 from aiokafka import AIOKafkaConsumer, TopicPartition
 from aiokafka.admin import AIOKafkaAdminClient, NewTopic
 from aiokafka.partitioner import DefaultPartitioner
@@ -23,16 +21,7 @@ from app.consumers.events import KST
 
 KAFKA_IMAGE = "apache/kafka:3.8.0"
 PARTITIONS = 3
-OLD_TOPICS = [
-    "answer.submitted",
-    "answer.submitted.dlq",
-    "interview.completed",
-    "interview.completed.dlq",
-    "report.generated",
-    "report.generated.dlq",
-]
 TOPICS = [
-    *OLD_TOPICS,
     "scoring.requested",
     "scoring.requested.dlq",
     "scoring.finished",
@@ -157,16 +146,6 @@ async def collect(
         await consumer.stop()
 
 
-def for_session(session_idx: int) -> Callable:
-    def predicate(record) -> bool:
-        try:
-            return json.loads(record.value)["payload"]["sessionId"] == session_idx
-        except (ValueError, KeyError, TypeError):
-            return False
-
-    return predicate
-
-
 async def committed_offsets(bootstrap: str, group: str, topic: str) -> dict[int, int]:
     """그룹이 커밋한 오프셋 (파티션 → 오프셋). 커밋이 없으면 빈 dict."""
     admin = AIOKafkaAdminClient(bootstrap_servers=bootstrap)
@@ -176,22 +155,3 @@ async def committed_offsets(bootstrap: str, group: str, topic: str) -> dict[int,
     finally:
         await admin.close()
     return {tp.partition: meta.offset for tp, meta in offsets.items() if tp.topic == topic}
-
-
-# --- DB ----------------------------------------------------------------------------
-
-
-def query(conninfo: str, sql: str, params: tuple = ()) -> list[tuple]:
-    with psycopg.connect(conninfo, autocommit=True) as conn:
-        return conn.execute(sql, params).fetchall()
-
-
-async def wait_db(conninfo: str, sql: str, params: tuple, expected) -> list[tuple]:
-    deadline = time.monotonic() + WAIT_SECONDS
-    while True:
-        rows = query(conninfo, sql, params)
-        if rows == expected:
-            return rows
-        if time.monotonic() >= deadline:
-            raise AssertionError(f"DB 상태가 기대와 다르다: {rows} != {expected}")
-        await asyncio.sleep(0.1)

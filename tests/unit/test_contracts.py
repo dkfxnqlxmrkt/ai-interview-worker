@@ -1,7 +1,8 @@
 """레포 간 계약(backend `src/test/resources/contracts/`) 검증 (AIS-31).
 
-- provider: `/ai/v1/questions/*` 응답·오류 응답, 요청 예시 수용, 발행하는 `report.generated` 본문.
-- consumer: backend 예시 이벤트(`answer.submitted`, `interview.completed`)를 worker 파싱이 처리한다.
+- provider: `/ai/v1/questions/*` 응답·오류 응답, 요청 예시 수용. 발행하는 결과 이벤트
+  본문은 `test_request_flow.py`가 확인한다.
+- consumer: backend 예시 이벤트(`scoring.requested`, `report.requested`)를 worker 파싱이 처리한다.
 - 음성 확인: 필수 필드를 빼거나 타입·형식을 바꾼 문서는 검증에 실패한다(검증기가 실제로 동작).
 
 계약 폴더가 없으면 로컬은 건너뛰고 CI는 실패한다(`tests/contracts.py`). 예시 목록으로
@@ -10,31 +11,23 @@ parametrize하지 않는다. 폴더가 없을 때 빈 매개변수 집합이 조
 
 import copy
 import json
-import uuid
 from datetime import datetime
-from decimal import Decimal
 
 import pytest
 from pydantic import BaseModel
 
 from app.api.schemas import FirstQuestionRequest, NextQuestionRequest, QuestionResponse
 from app.consumers.events import (
-    AnswerSubmittedPayload,
     EventEnvelope,
     EventType,
-    InterviewCompletedPayload,
     InvalidEventError,
     ReportFinishedPayload,
-    ReportGeneratedPayload,
     ReportRequestedItem,
     ReportRequestedPayload,
     ScoringFinishedPayload,
     ScoringRequestedPayload,
     parse_envelope,
 )
-from app.consumers.producer import EventPublisher
-from app.db.interview_repository import ReportRow
-from app.scoring.report_service import completed_publication, failed_publication
 from tests.contracts import (
     WORKER_AREAS,
     assert_contract,
@@ -60,7 +53,6 @@ NEXT = "/ai/v1/questions/next"
 FIRST_RESPONSE = "ai-worker/questions-first.response.schema.json"
 NEXT_RESPONSE = "ai-worker/questions-next.response.schema.json"
 ERROR_RESPONSE = "ai-worker/error.response.schema.json"
-REPORT_GENERATED = "events/report.generated.schema.json"
 TRACE = "contract-trace-1"
 
 
@@ -104,12 +96,6 @@ def _schema_keys(schema: str, *pointer: str) -> tuple[set[str], set[str]]:
             "ai-worker/questions-next.request.schema.json",
             ("properties", "qaHistory", "items"),
         ),
-        (AnswerSubmittedPayload, "events/answer.submitted.schema.json", ("properties", "payload")),
-        (
-            InterviewCompletedPayload,
-            "events/interview.completed.schema.json",
-            ("properties", "payload"),
-        ),
         (
             ScoringRequestedPayload,
             "events/scoring.requested.schema.json",
@@ -126,8 +112,6 @@ def _schema_keys(schema: str, *pointer: str) -> tuple[set[str], set[str]]:
         "first-request",
         "next-request",
         "qa-history-item",
-        "answer.submitted",
-        "completed",
         "scoring.requested",
         "report.requested",
         "report.requested-item",
@@ -146,7 +130,6 @@ def test_worker_input_models_require_only_contract_fields(model, schema, pointer
     [
         (QuestionResponse, FIRST_RESPONSE, ()),
         (QuestionResponse, NEXT_RESPONSE, ()),
-        (ReportGeneratedPayload, REPORT_GENERATED, ("properties", "payload")),
         (
             ScoringFinishedPayload,
             "events/scoring.finished.schema.json",
@@ -157,7 +140,6 @@ def test_worker_input_models_require_only_contract_fields(model, schema, pointer
     ids=[
         "first-response",
         "next-response",
-        "report.generated",
         "scoring.finished",
         "report.finished",
     ],
@@ -282,57 +264,12 @@ async def test_request_examples_are_accepted(path, name, schema) -> None:
     assert_contract(schema, response.json())
 
 
-# --- provider: report.generated 발행 ---------------------------------------------------------
-
-
-class _CapturingProducer:
-    def __init__(self) -> None:
-        self.sent: list[dict] = []
-
-    async def start(self) -> None: ...
-
-    async def stop(self) -> None: ...
-
-    async def send_and_wait(self, topic, value=None, key=None, partition=None, headers=None):
-        self.sent.append({"topic": topic, "value": value, "key": key, "headers": headers})
-
-
-@pytest.mark.parametrize(
-    "payload",
-    [
-        completed_publication(42, 1024, ReportRow(idx=305, total_score=Decimal("87.50"))),
-        completed_publication(42, 1024, ReportRow(idx=306, total_score=Decimal("0.00"))),
-        completed_publication(42, 1024, ReportRow(idx=307, total_score=Decimal("100.00"))),
-        failed_publication(42, 1024),
-    ],
-    ids=["completed", "completed-0", "completed-100", "failed"],
-)
-async def test_published_report_generated_matches_contract(payload) -> None:
-    """EventPublisher가 브로커로 넘기는 바이트 그대로 검증한다."""
-    producer = _CapturingProducer()
-    event_id = await EventPublisher(producer).publish_report_generated(
-        source_event_id=uuid.uuid4(), trace_id=TRACE, payload=payload
-    )
-    [record] = producer.sent
-    assert record["topic"] == "report.generated"
-    body = json.loads(record["value"])
-    assert_contract(REPORT_GENERATED, body)
-    assert body["eventId"] == str(event_id)
-    assert dict(record["headers"])["X-Event-Id"] == str(event_id).encode()
-
-
 # --- consumer: backend 예시 이벤트를 처리한다 -------------------------------------------------
 
 
 @pytest.mark.parametrize(
     ("name", "payload_type", "event_type"),
     [
-        ("answer.submitted", AnswerSubmittedPayload, EventType.ANSWER_SUBMITTED),
-        ("answer.submitted--no-answer", AnswerSubmittedPayload, EventType.ANSWER_SUBMITTED),
-        ("interview.completed", InterviewCompletedPayload, EventType.INTERVIEW_COMPLETED),
-        # backend Consumer 몫이지만 worker 모델로도 읽혀야 발행 모델이 계약과 어긋나지 않는다
-        ("report.generated--completed", ReportGeneratedPayload, EventType.REPORT_GENERATED),
-        ("report.generated--failed", ReportGeneratedPayload, EventType.REPORT_GENERATED),
         ("scoring.requested", ScoringRequestedPayload, EventType.SCORING_REQUESTED),
         (
             "scoring.requested--no-answer-without-knowledge",
@@ -341,6 +278,7 @@ async def test_published_report_generated_matches_contract(payload) -> None:
         ),
         ("report.requested", ReportRequestedPayload, EventType.REPORT_REQUESTED),
         ("report.requested--no-tags", ReportRequestedPayload, EventType.REPORT_REQUESTED),
+        # backend Consumer 몫이지만 worker 모델로도 읽혀야 발행 모델이 계약과 어긋나지 않는다
         ("scoring.finished--completed", ScoringFinishedPayload, EventType.SCORING_FINISHED),
         ("scoring.finished--no-answer", ScoringFinishedPayload, EventType.SCORING_FINISHED),
         ("scoring.finished--failed", ScoringFinishedPayload, EventType.SCORING_FINISHED),
@@ -386,16 +324,17 @@ def _set(path: tuple[str, ...], value):
 @pytest.mark.parametrize(
     ("name", "mutate"),
     [
-        ("events/answer.submitted", _drop(("eventId",))),
-        ("events/answer.submitted", _drop(("payload", "answerText"))),
-        ("events/answer.submitted", _set(("payload", "sessionId"), "1024")),
-        ("events/interview.completed", _drop(("payload", "totalQuestions"))),
-        ("events/interview.completed", _set(("occurredAt",), "2026-12-03T11:40:00")),
-        ("events/report.generated--completed", _drop(("payload", "status"))),
-        ("events/report.generated--completed", _set(("payload", "totalScore"), None)),
-        ("events/report.generated--completed", _set(("payload", "extra"), 1)),
-        ("events/report.generated--failed", _set(("payload", "reportId"), 305)),
-        ("events/report.generated--failed", _set(("eventId",), "not-a-uuid")),
+        ("events/scoring.requested", _drop(("eventId",))),
+        ("events/scoring.requested", _drop(("payload", "answerText"))),
+        ("events/scoring.requested", _set(("payload", "sessionId"), "1024")),
+        ("events/report.requested", _drop(("payload", "items"))),
+        ("events/report.requested", _set(("occurredAt",), "2026-12-03T11:40:00")),
+        ("events/report.finished--completed", _drop(("payload", "status"))),
+        ("events/report.finished--completed", _set(("payload", "categoryScores"), None)),
+        ("events/scoring.finished--completed", _set(("payload", "score"), None)),
+        ("events/scoring.finished--completed", _set(("payload", "extra"), 1)),
+        ("events/scoring.finished--failed", _set(("payload", "score"), 80)),
+        ("events/scoring.finished--failed", _set(("eventId",), "not-a-uuid")),
         ("ai-worker/questions-first.response", _drop(("knowledgeId",))),
         ("ai-worker/questions-first.response", _drop(("idealAnswerSummary",))),
         ("ai-worker/questions-next.response--follow-up", _set(("questionType",), "SUB")),
@@ -415,18 +354,6 @@ def test_broken_documents_fail_contract(name, mutate) -> None:
 @pytest.mark.parametrize(
     ("name", "payload_type", "event_type", "mutate"),
     [
-        (
-            "answer.submitted",
-            AnswerSubmittedPayload,
-            EventType.ANSWER_SUBMITTED,
-            _drop(("payload", "qaLogId")),
-        ),
-        (
-            "interview.completed",
-            InterviewCompletedPayload,
-            EventType.INTERVIEW_COMPLETED,
-            _drop(("payload", "userId")),
-        ),
         (
             "scoring.requested",
             ScoringRequestedPayload,
@@ -453,8 +380,6 @@ def test_broken_documents_fail_contract(name, mutate) -> None:
         ),
     ],
     ids=[
-        "answer.submitted",
-        "interview.completed",
         "scoring.requested-no-knowledge-key",
         "scoring.requested-session-0",
         "report.requested-no-items",

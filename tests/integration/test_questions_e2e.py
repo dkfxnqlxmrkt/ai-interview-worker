@@ -1,7 +1,7 @@
 """엔드투엔드: 실제 lifespan(DB 풀 → 실제 임베딩 모델 → PgKnowledgeRepository → LLM Adapter)으로
 띄운 앱에 `/ai/v1/questions/first`·`/next`를 보낸다. (AIS-21 DoD 1·2)
 
-- DB는 Testcontainers pgvector 하나에 면접 DB와 Worker DB(지식)를 나눠 둔다.
+- DB는 Testcontainers pgvector의 Worker DB다. 접속 값은 배포처럼 `DB_*`와 섞어 넣는다.
 - LLM은 `LLM_PROVIDER=fake`.
 - 설정은 환경변수로 주입하고 `get_settings.cache_clear()`로 다시 읽게 한다.
 - `asgi-lifespan`이 없으므로 `app.router.lifespan_context(app)`로 lifespan을 직접 실행한다.
@@ -59,7 +59,7 @@ class E2E:
 
 
 @pytest_asyncio.fixture(scope="module", loop_scope="session")
-async def e2e(postgres, worker_db, embedder) -> AsyncIterator[E2E]:
+async def e2e(worker_db, embedder) -> AsyncIterator[E2E]:
     delete_knowledge(worker_db.conninfo, [COMBO_E2E])
     vectors = [await embedder.embed(text) for text in QUESTIONS]
     ids = insert_knowledge(
@@ -79,7 +79,15 @@ async def e2e(postgres, worker_db, embedder) -> AsyncIterator[E2E]:
         return adapter
 
     with pytest.MonkeyPatch.context() as mp:
-        for key, value in {**postgres.env(), **worker_db.env("WORKER_")}.items():
+        # 면접 DB 이름·계정을 넘기는 배포에서도 읽지 않는다(없는 DB·계정이라 읽으면 기동이 실패한다)
+        for key, value in {
+            "DB_HOST": worker_db.host,
+            "DB_PORT": str(worker_db.port),
+            "DB_NAME": "no_such_interview_db",
+            "DB_USER": "no_such_user",
+            "DB_PASSWORD": "wrong",
+            "WORKER_DB_PASSWORD": worker_db.password,
+        }.items():
             mp.setenv(key, value)
         mp.setenv("LLM_PROVIDER", "fake")
         # 실제 팩토리를 그대로 부르고 만든 어댑터만 붙잡는다 (fail_next 주입용)

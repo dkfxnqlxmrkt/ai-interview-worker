@@ -18,6 +18,7 @@ from app.llm.base import (
     LLMTimeoutError,
     ReportItem,
     ReportRequest,
+    ReportResult,
 )
 from app.llm.factory import create_llm_adapter, warm_up_llm_adapter, wrap_with_priority
 from app.llm.fake import FakeLLMAdapter
@@ -98,6 +99,11 @@ class GatedLLM(FakeLLMAdapter):
         await self.background_gate.wait()
         return await super().evaluate_answer(request)
 
+    async def generate_report(self, request: ReportRequest) -> ReportResult:
+        self.started.append("report")
+        await self.background_gate.wait()
+        return await super().generate_report(request)
+
 
 def make(inner, time_: FakeTime, *, concurrency=1, delay=3.0, quiet=5.0, **kwargs):
     return PriorityLLMAdapter(
@@ -111,12 +117,12 @@ def make(inner, time_: FakeTime, *, concurrency=1, delay=3.0, quiet=5.0, **kwarg
     )
 
 
-async def test_background_waits_for_delay():
+async def test_report_waits_for_delay():
     time_ = FakeTime()
     inner = GatedLLM()
     adapter = make(inner, time_)
 
-    task = asyncio.create_task(adapter.evaluate_answer(EVALUATION))
+    task = asyncio.create_task(adapter.generate_report(REPORT))
     await settle()
     assert inner.started == []
 
@@ -124,8 +130,25 @@ async def test_background_waits_for_delay():
     assert inner.started == []
 
     await time_.advance(0.1)
-    assert inner.started == ["evaluate"]
-    assert isinstance(await task, AnswerEvaluation)
+    assert inner.started == ["report"]
+    assert isinstance(await task, ReportResult)
+
+
+async def test_evaluation_skips_delay_but_waits_quiet():
+    """고정 delay는 리포트에만 있다. 채점은 자리와 꼬리질문 종료 뒤 quiet만 기다린다."""
+    time_ = FakeTime()
+    inner = GatedLLM()
+    inner.follow_up_gate.set()
+    adapter = make(inner, time_, delay=3.0, quiet=1.0)
+
+    await adapter.evaluate_answer(EVALUATION)  # 시간이 흐르지 않아도 끝난다
+    await adapter.generate_follow_up(FOLLOW_UP)
+    task = asyncio.create_task(adapter.evaluate_answer(EVALUATION))
+    await settle()
+    assert inner.started == ["evaluate", "follow_up"]
+    await time_.advance(1)
+    assert inner.started == ["evaluate", "follow_up", "evaluate"]
+    await task
 
 
 async def test_background_without_delay_and_no_interactive_starts_immediately():
@@ -144,7 +167,7 @@ async def test_background_does_not_start_while_interactive_in_flight_then_waits_
     adapter = make(inner, time_)
 
     follow_up = asyncio.create_task(adapter.generate_follow_up(FOLLOW_UP))
-    background = asyncio.create_task(adapter.evaluate_answer(EVALUATION))
+    background = asyncio.create_task(adapter.generate_report(REPORT))
     await settle()
     assert inner.started == ["follow_up"]
     assert adapter.interactive_in_flight == 1
@@ -161,7 +184,7 @@ async def test_background_does_not_start_while_interactive_in_flight_then_waits_
     await time_.advance(4.9)
     assert inner.started == ["follow_up"]
     await time_.advance(0.1)  # 종료 후 quiet 5s 경과
-    assert inner.started == ["follow_up", "evaluate"]
+    assert inner.started == ["follow_up", "report"]
     await background
 
 
@@ -208,21 +231,21 @@ async def test_background_calls_are_serialized_with_concurrency_one():
     inner.background_gate.clear()
     adapter = make(inner, time_, delay=1.0, quiet=0)
 
-    first = asyncio.create_task(adapter.evaluate_answer(EVALUATION))
-    second = asyncio.create_task(adapter.evaluate_answer(EVALUATION))
+    first = asyncio.create_task(adapter.generate_report(REPORT))
+    second = asyncio.create_task(adapter.generate_report(REPORT))
     await settle()
     await time_.advance(1)
-    assert inner.started == ["evaluate"]
+    assert inner.started == ["report"]
 
     await time_.advance(10)  # 첫 번째가 끝나지 않았으므로 두 번째는 세마포어에서 대기
-    assert inner.started == ["evaluate"]
+    assert inner.started == ["report"]
 
     inner.background_gate.set()
     await first
     await settle()
-    assert inner.started == ["evaluate"]  # 두 번째도 세마포어 획득 후 delay를 기다린다
+    assert inner.started == ["report"]  # 두 번째도 세마포어 획득 후 delay를 기다린다
     await time_.advance(1)
-    assert inner.started == ["evaluate", "evaluate"]
+    assert inner.started == ["report", "report"]
     await second
 
 
@@ -246,19 +269,19 @@ async def test_starvation_cap_lets_background_proceed(caplog):
     adapter = make(inner, time_, background_max_wait_seconds=20.0)
 
     follow_up = asyncio.create_task(adapter.generate_follow_up(FOLLOW_UP))  # 끝나지 않음
-    background = asyncio.create_task(adapter.evaluate_answer(EVALUATION))
+    background = asyncio.create_task(adapter.generate_report(REPORT))
     await settle()
     await time_.advance(19.9)
     assert inner.started == ["follow_up"]
 
     with caplog.at_level(logging.INFO, logger="app.llm.priority"):
         await time_.advance(0.1)
-        assert inner.started == ["follow_up", "evaluate"]
+        assert inner.started == ["follow_up", "report"]
         await background
 
     record = caplog.records[-1]
     assert record.levelno == logging.WARNING
-    assert record.llmOperation == "evaluate_answer"
+    assert record.llmOperation == "generate_report"
     assert record.llmQueueWaitMs == 20000
 
     inner.follow_up_gate.set()
@@ -336,16 +359,16 @@ async def test_cancel_waiting_background_releases_semaphore():
     inner = GatedLLM()
     adapter = make(inner, time_, delay=3.0, quiet=0)
 
-    waiting = asyncio.create_task(adapter.evaluate_answer(EVALUATION))
+    waiting = asyncio.create_task(adapter.generate_report(REPORT))
     await settle()
     waiting.cancel()  # delay 대기 중 취소
     with pytest.raises(asyncio.CancelledError):
         await waiting
 
-    second = asyncio.create_task(adapter.evaluate_answer(EVALUATION))
+    second = asyncio.create_task(adapter.generate_report(REPORT))
     await settle()
     await time_.advance(3)
-    assert inner.started == ["evaluate"]
+    assert inner.started == ["report"]
     await second
 
 
@@ -399,7 +422,7 @@ async def test_real_sleep_short_delay():
     await adapter.generate_follow_up(FOLLOW_UP)
     loop = asyncio.get_running_loop()
     started = loop.time()
-    await adapter.evaluate_answer(EVALUATION)
+    await adapter.generate_report(REPORT)
     assert loop.time() - started >= 0.04
 
 
@@ -415,7 +438,7 @@ async def test_wrap_with_priority_uses_settings():
     assert wrapped.inner is inner
     assert wrapped._background_delay_seconds == 1.5
     assert wrapped._background_quiet_seconds == 4.0
-    assert wrapped._coordinator.concurrency == 2
+    assert wrapped._coordinator._local.concurrency == 2
     assert callable(wrapped.warm_up)
     await wrapped.aclose()
 

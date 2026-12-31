@@ -17,7 +17,6 @@ from pydantic import (
     NonNegativeInt,
     ValidationError,
     field_serializer,
-    model_validator,
 )
 from pydantic.alias_generators import to_camel
 
@@ -27,9 +26,6 @@ from app.llm.base import CategoryScores, EmotionCategory, IntentCategory
 
 KST = timezone(timedelta(hours=9))
 
-TOPIC_ANSWER_SUBMITTED = "answer.submitted"
-TOPIC_INTERVIEW_COMPLETED = "interview.completed"
-TOPIC_REPORT_GENERATED = "report.generated"
 TOPIC_SCORING_REQUESTED = "scoring.requested"
 TOPIC_SCORING_FINISHED = "scoring.finished"
 TOPIC_REPORT_REQUESTED = "report.requested"
@@ -40,10 +36,6 @@ HEADER_TRACE_ID = "X-Trace-Id"
 HEADER_EVENT_ID = "X-Event-Id"
 HEADER_RETRY_COUNT = "X-Retry-Count"
 
-# report.generated의 eventId를 원본 이벤트에서 결정적으로 만들기 위한 네임스페이스.
-# 같은 원본 이벤트를 다시 처리해 재발행해도 eventId가 같으므로
-# 이메일은 알림 서비스의 processed_events가, 화면 알림은 프론트엔드가 SSE id로 중복을 거른다.
-REPORT_EVENT_NAMESPACE = uuid.UUID("6f1c2a3e-8a8f-4b55-9a3e-2b7d4c1e0a90")
 # scoring.finished·report.finished의 eventId용. 같은 요청의 같은 status 결과는 항상 같은 eventId다
 RESULT_EVENT_NAMESPACE = uuid.UUID("b3f0c8d4-52a7-4e0b-8f6d-91c27e5ad318")
 
@@ -57,59 +49,10 @@ class _CamelModel(BaseModel):
 
 
 class EventType(StrEnum):
-    ANSWER_SUBMITTED = "ANSWER_SUBMITTED"
-    INTERVIEW_COMPLETED = "INTERVIEW_COMPLETED"
-    REPORT_GENERATED = "REPORT_GENERATED"
     SCORING_REQUESTED = "SCORING_REQUESTED"
     SCORING_FINISHED = "SCORING_FINISHED"
     REPORT_REQUESTED = "REPORT_REQUESTED"
     REPORT_FINISHED = "REPORT_FINISHED"
-
-
-class AnswerSubmittedPayload(_CamelModel):
-    session_id: int
-    user_id: int
-    qa_log_id: int
-    step: int
-    occupation: Occupation
-    experience: Experience
-    question_text: str
-    answer_text: str  # 빈 문자열은 무응답 (채점 대상)
-
-
-class InterviewCompletedPayload(_CamelModel):
-    session_id: int
-    user_id: int
-    occupation: Occupation
-    experience: Experience
-    total_questions: int = Field(ge=0)  # SKIPPED 제외 문항 수
-
-
-class ReportStatus(StrEnum):
-    COMPLETED = "COMPLETED"
-    FAILED = "FAILED"
-
-
-class ReportGeneratedPayload(_CamelModel):
-    """COMPLETED면 report_id·total_score가 값, FAILED면 둘 다 None (JSON null로 직렬화된다).
-
-    계약(report.generated JSON Schema의 status별 조건)을 어기는 조합은 만들 수 없다(ValueError).
-    """
-
-    session_id: int
-    user_id: int
-    report_id: int | None
-    total_score: float | None
-    status: ReportStatus
-
-    @model_validator(mode="after")
-    def _check_status_fields(self) -> "ReportGeneratedPayload":
-        has_values = (self.report_id is not None, self.total_score is not None)
-        if self.status == ReportStatus.COMPLETED and has_values != (True, True):
-            raise ValueError("COMPLETED report.generated requires reportId and totalScore")
-        if self.status == ReportStatus.FAILED and has_values != (False, False):
-            raise ValueError("FAILED report.generated requires null reportId and totalScore")
-        return self
 
 
 class ScoringRequestedPayload(_CamelModel):
@@ -207,25 +150,6 @@ def parse_envelope[P: BaseModel](
     if envelope.event_type != expected:
         raise InvalidEventError(f"eventType 불일치: {envelope.event_type} != {expected}")
     return envelope
-
-
-def build_report_generated(
-    *,
-    source_event_id: uuid.UUID,
-    trace_id: str,
-    payload: ReportGeneratedPayload,
-    now: datetime | None = None,
-) -> EventEnvelope[ReportGeneratedPayload]:
-    """report.generated 봉투. eventId는 (원본 eventId, status)로 결정적으로 만든다."""
-    event_id = uuid.uuid5(REPORT_EVENT_NAMESPACE, f"{source_event_id}:{payload.status.value}")
-    occurred_at = (now or datetime.now(KST)).astimezone(KST)
-    return EventEnvelope[ReportGeneratedPayload](
-        event_id=event_id,
-        trace_id=trace_id,
-        event_type=EventType.REPORT_GENERATED,
-        occurred_at=occurred_at,
-        payload=payload,
-    )
 
 
 def build_result[P: ScoringFinishedPayload | ReportFinishedPayload](
