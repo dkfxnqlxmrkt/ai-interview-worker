@@ -64,6 +64,8 @@ curl -s localhost:8000/health/llm   # {"llmProvider":"fake","reachable":true}
 
 ## outage 모드 예상 시간
 
+아래는 옛 흐름(`answer.submitted`·`interview.completed`) 기준이다. 새 흐름(AIS-106)이 켜진 환경의 시간은 아직 재지 않았다.
+
 이 계산은 기본 설정과 `http://127.0.0.1:1`처럼 연결이 즉시 거부되는 주소를 전제로 한다. 각 LLM 호출은 수 ms 안에 `LLMUnavailableError`로 실패한다.
 
 예상 시간은 worker 1개 기준이다. 여러 Pod여도 세션 대기는 DB 상태로 풀리므로(AIS-64) 시도마다 30초씩 기다리지 않는다. 늘어나는 시간은 다른 Pod가 받은 종료·다음 질문을 확인하는 간격(최대 1초)과 실행 자리를 얻는 시간(호출마다 1~2초 안팎, 다른 세션이 함께 돌면 그 호출이 끝날 때까지)이다. HPA 증설로 처리 중 리밸런스가 일어나면 메시지를 처음부터 다시 처리하므로 그만큼 더 걸린다. 다중 Pod의 전체 시간은 아직 실측하지 않았다.

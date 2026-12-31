@@ -24,7 +24,12 @@ from app.consumers.events import (
     EventType,
     InterviewCompletedPayload,
     InvalidEventError,
+    ReportFinishedPayload,
     ReportGeneratedPayload,
+    ReportRequestedItem,
+    ReportRequestedPayload,
+    ScoringFinishedPayload,
+    ScoringRequestedPayload,
     parse_envelope,
 )
 from app.consumers.producer import EventPublisher
@@ -105,8 +110,28 @@ def _schema_keys(schema: str, *pointer: str) -> tuple[set[str], set[str]]:
             "events/interview.completed.schema.json",
             ("properties", "payload"),
         ),
+        (
+            ScoringRequestedPayload,
+            "events/scoring.requested.schema.json",
+            ("properties", "payload"),
+        ),
+        (ReportRequestedPayload, "events/report.requested.schema.json", ("properties", "payload")),
+        (
+            ReportRequestedItem,
+            "events/report.requested.schema.json",
+            ("properties", "payload", "properties", "items", "items"),
+        ),
     ],
-    ids=["first-request", "next-request", "qa-history-item", "answer.submitted", "completed"],
+    ids=[
+        "first-request",
+        "next-request",
+        "qa-history-item",
+        "answer.submitted",
+        "completed",
+        "scoring.requested",
+        "report.requested",
+        "report.requested-item",
+    ],
 )
 def test_worker_input_models_require_only_contract_fields(model, schema, pointer) -> None:
     """worker가 받는 모델이 계약에 없는 키를 요구하지 않는다 (backend가 보내지 않는 필수 키)."""
@@ -122,8 +147,20 @@ def test_worker_input_models_require_only_contract_fields(model, schema, pointer
         (QuestionResponse, FIRST_RESPONSE, ()),
         (QuestionResponse, NEXT_RESPONSE, ()),
         (ReportGeneratedPayload, REPORT_GENERATED, ("properties", "payload")),
+        (
+            ScoringFinishedPayload,
+            "events/scoring.finished.schema.json",
+            ("properties", "payload"),
+        ),
+        (ReportFinishedPayload, "events/report.finished.schema.json", ("properties", "payload")),
     ],
-    ids=["first-response", "next-response", "report.generated"],
+    ids=[
+        "first-response",
+        "next-response",
+        "report.generated",
+        "scoring.finished",
+        "report.finished",
+    ],
 )
 def test_worker_output_models_cover_contract_fields(model, schema, pointer) -> None:
     """worker가 보내는 모델의 키가 계약 키와 정확히 같다 (추가 필드 금지, 모든 키 필수)."""
@@ -296,6 +333,19 @@ async def test_published_report_generated_matches_contract(payload) -> None:
         # backend Consumer 몫이지만 worker 모델로도 읽혀야 발행 모델이 계약과 어긋나지 않는다
         ("report.generated--completed", ReportGeneratedPayload, EventType.REPORT_GENERATED),
         ("report.generated--failed", ReportGeneratedPayload, EventType.REPORT_GENERATED),
+        ("scoring.requested", ScoringRequestedPayload, EventType.SCORING_REQUESTED),
+        (
+            "scoring.requested--no-answer-without-knowledge",
+            ScoringRequestedPayload,
+            EventType.SCORING_REQUESTED,
+        ),
+        ("report.requested", ReportRequestedPayload, EventType.REPORT_REQUESTED),
+        ("report.requested--no-tags", ReportRequestedPayload, EventType.REPORT_REQUESTED),
+        ("scoring.finished--completed", ScoringFinishedPayload, EventType.SCORING_FINISHED),
+        ("scoring.finished--no-answer", ScoringFinishedPayload, EventType.SCORING_FINISHED),
+        ("scoring.finished--failed", ScoringFinishedPayload, EventType.SCORING_FINISHED),
+        ("report.finished--completed", ReportFinishedPayload, EventType.REPORT_FINISHED),
+        ("report.finished--failed", ReportFinishedPayload, EventType.REPORT_FINISHED),
     ],
 )
 def test_example_events_are_parsed(name, payload_type, event_type) -> None:
@@ -377,8 +427,39 @@ def test_broken_documents_fail_contract(name, mutate) -> None:
             EventType.INTERVIEW_COMPLETED,
             _drop(("payload", "userId")),
         ),
+        (
+            "scoring.requested",
+            ScoringRequestedPayload,
+            EventType.SCORING_REQUESTED,
+            _drop(("payload", "knowledgeId")),
+        ),
+        (
+            "scoring.requested",
+            ScoringRequestedPayload,
+            EventType.SCORING_REQUESTED,
+            _set(("payload", "sessionId"), 0),
+        ),
+        (
+            "report.requested",
+            ReportRequestedPayload,
+            EventType.REPORT_REQUESTED,
+            _set(("payload", "items"), []),
+        ),
+        (
+            "report.requested",
+            ReportRequestedPayload,
+            EventType.REPORT_REQUESTED,
+            _set(("payload", "intentCounts"), {"unknown": 1}),
+        ),
     ],
-    ids=["answer.submitted", "interview.completed"],
+    ids=[
+        "answer.submitted",
+        "interview.completed",
+        "scoring.requested-no-knowledge-key",
+        "scoring.requested-session-0",
+        "report.requested-no-items",
+        "report.requested-unknown-intent",
+    ],
 )
 def test_broken_example_events_are_rejected_by_consumer(
     name, payload_type, event_type, mutate

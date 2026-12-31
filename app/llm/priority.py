@@ -73,7 +73,8 @@ Pod 간 공유(AIS-64, `GateCoordinator`, app/llm/coordination.py):
 - 판정은 시각이 아니라 문항 순번으로 한다. 이벤트 소비보다 먼저 끝난 다음 질문 응답도 잡히고,
   질문을 받자마자 답해도 "그 질문을 낸 응답"(nextStep == answered_step)으로는 풀리지 않는다.
   Core API 발행 지연·시계 오차와도 무관하다.
-- `evaluate_answer_after_session_wait`: 세션 대기를 마친 채점 호출. 고정 delay는 건너뛰고
+- `evaluate_answer_after_session_wait`: 세션 대기를 마쳤거나 대기가 필요 없는(scoring.requested,
+  다음 질문이 저장된 뒤에 요청됨) 채점 호출. 고정 delay는 건너뛰고
   interactive 진행 중·quiet 대기와 굶주림 상한은 그대로 적용한다.
 - 대기 상한·경과 시간·세션 기록 정리는 모두 단조 시계(`clock`)로 잰다.
 - 메모리 기록은 빠른 경로다. 없으면 공유 저장소(DB의 세션 상태·문항 순번)를 바로 확인하고,
@@ -297,7 +298,7 @@ class PriorityLLMAdapter:
     async def evaluate_answer_after_session_wait(
         self, request: AnswerEvaluationRequest
     ) -> AnswerEvaluation:
-        """세션 대기(`wait_for_next_question`)를 마친 answer.submitted 채점. 고정 delay 없음."""
+        """세션 대기를 마친 answer.submitted 채점과 scoring.requested 채점. 고정 delay 없음."""
         return await self._run_background(
             "evaluate_answer", lambda: self._inner.evaluate_answer(request), apply_delay=False
         )

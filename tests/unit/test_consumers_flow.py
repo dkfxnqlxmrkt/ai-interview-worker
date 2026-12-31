@@ -39,7 +39,10 @@ from app.consumers.runtime import KafkaRuntime, build_kafka_runtime
 from app.core.config import Settings
 from app.core.trace import get_trace_id
 from app.llm.base import LLMTimeoutError
+from app.llm.fake import FakeLLMAdapter
+from app.scoring.request_service import RequestService
 from app.scoring.results import AnswerScoringResult, Outcome, ReportProcessingResult
+from tests.fakes import FakeRepository
 
 TOPIC = "interview.completed"
 TP = TopicPartition(TOPIC, 1)
@@ -973,6 +976,7 @@ async def test_runtime_starts_producer_with_retry_then_consumers_and_stops_in_or
     runtime = KafkaRuntime(
         answer_service=FakeAnswerService(),
         report_service=FakeReportService(events),
+        request_service=RequestService(FakeRepository([]), FakeLLMAdapter()),
         answer_group="ai-answer-analyzer",
         report_group="ai-report-generator",
         retry_policy=RetryPolicy(),
@@ -984,9 +988,16 @@ async def test_runtime_starts_producer_with_retry_then_consumers_and_stops_in_or
     await runtime.start()
     await runtime.wait_until_consuming(2)
     assert sleep.delays == [1.0, 2.0]  # Producer 기동 재시도 백오프
-    assert set(created) == {"ai-answer-analyzer", "ai-report-generator"}
+    assert set(created) == {
+        "ai-answer-analyzer",
+        "ai-report-generator",
+        "ai-scoring-worker",
+        "ai-report-worker",
+    }
     assert created["ai-answer-analyzer"].subscribed[0] == ["answer.submitted"]
     assert created["ai-report-generator"].subscribed[0] == ["interview.completed"]
+    assert created["ai-scoring-worker"].subscribed[0] == ["scoring.requested"]
+    assert created["ai-report-worker"].subscribed[0] == ["report.requested"]
 
     await runtime.stop()
     assert all(c.stopped for c in created.values())
@@ -1008,6 +1019,6 @@ async def test_build_kafka_runtime_reads_message_budget_from_settings():
     await runtime.start()
     try:
         await runtime.wait_until_consuming(2)
-        assert [worker._processor.budget_seconds for worker in runtime.workers] == [123.0, 123.0]
+        assert [worker._processor.budget_seconds for worker in runtime.workers] == [123.0] * 4
     finally:
         await runtime.stop()

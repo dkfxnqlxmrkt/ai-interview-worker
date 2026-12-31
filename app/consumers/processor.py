@@ -15,6 +15,10 @@
   DLQ 적재 실패 → REDELIVER(오프셋 미커밋, 같은 메시지를 다시 처리).
 - DLQ 훅(세션 FAILED·FAILED 발행 등)도 같은 정책으로 재시도한다. 소진하면 ERROR 로그를 남기고
   COMMIT한다 — 원본은 이미 DLQ에 있고, 세션은 Core API 분석 타임아웃이 FAILED로 정리한다.
+- 핸들러나 DLQ 훅이 결과 레코드를 돌려주면(scoring.requested·report.requested) 발행이 확인될
+  때까지 레코드를 들고 발행만 다시 시도하고(1s부터 최대 30s 간격), 확인된 뒤에 COMMIT한다.
+  포기하지 않으며 처리 예산에 넣지 않는다(발행 실패가 FAILED 결과나 LLM 재호출로 이어지지 않는다).
+  기다리는 동안에도 poll은 계속된다(runner.py). 종료·리밸런스로 취소되면 커밋하지 않는다.
 - 로그에는 답변·LLM 원문·예외 메시지를 넣지 않는다(오류 유형 이름만).
 
 ## 취소 안전성 (예산 초과로 시도를 취소할 때)
@@ -41,8 +45,14 @@ from typing import Any
 from app.consumers.events import HEADER_TRACE_ID, EventEnvelope, InvalidEventError
 from app.consumers.handlers import DeadLetterReason, EventHandler
 from app.consumers.producer import EventPublisher
-from app.consumers.records import IncomingRecord, build_dlq_record, header_value, peek_ids
-from app.consumers.retry import RetryPolicy, budget_remaining, should_dead_letter
+from app.consumers.records import (
+    IncomingRecord,
+    OutgoingRecord,
+    build_dlq_record,
+    header_value,
+    peek_ids,
+)
+from app.consumers.retry import RetryPolicy, budget_remaining, capped_backoff, should_dead_letter
 from app.core.deadline import bind_processing_deadline
 from app.core.trace import bind_trace_id, is_valid_trace_id
 
@@ -131,8 +141,7 @@ class MessageProcessor:
                 return await self._budget_exceeded(record, envelope, retries, None, extra)
             try:
                 async with asyncio.timeout(None if math.isinf(remaining) else remaining) as scope:
-                    await self._handler.handle(envelope)
-                return Disposition.COMMIT
+                    result = await self._handler.handle(envelope)
             except Exception as exc:
                 if isinstance(exc, TimeoutError) and scope.expired():
                     # 남은 예산으로 건 시간 제한이 시도를 취소했다
@@ -162,6 +171,34 @@ class MessageProcessor:
                     },
                 )
                 await self._sleep(delay)
+            else:
+                return await self._publish_result(result, extra)
+
+    async def _publish_result(self, result: OutgoingRecord | None, extra: dict) -> Disposition:
+        """결과 발행이 확인될 때까지 기다린 뒤 COMMIT. 결과가 없으면 바로 COMMIT."""
+        if result is None:
+            return Disposition.COMMIT
+        failures = 0
+        while True:
+            try:
+                await self._publisher.send_without_timeout(result)
+            except Exception as exc:
+                failures += 1
+                delay = capped_backoff(failures)
+                logger.error(
+                    "result publish failed, retrying",
+                    extra={
+                        **extra,
+                        "targetTopic": result.topic,
+                        "errorType": type(exc).__name__,
+                        "retry": failures,
+                        "delaySeconds": delay,
+                    },
+                )
+                await self._sleep(delay)
+            else:
+                logger.info("result published", extra={**extra, "targetTopic": result.topic})
+                return Disposition.COMMIT
 
     async def _budget_exceeded(
         self,
@@ -220,26 +257,26 @@ class MessageProcessor:
                 "reason": reason.value,
             },
         )
-        if envelope is not None:
-            await self._run_dead_letter_hook(envelope, reason, extra)
-        # 파싱할 수 없는 메시지는 훅이 없다(세션은 Core API 분석 타임아웃이 정리한다)
-        return Disposition.COMMIT
+        if envelope is None:
+            # 파싱할 수 없는 메시지는 훅이 없다(세션은 Core API 분석 타임아웃이 정리한다)
+            return Disposition.COMMIT
+        result = await self._run_dead_letter_hook(envelope, reason, extra)
+        return await self._publish_result(result, extra)
 
     async def _run_dead_letter_hook(
         self, envelope: EventEnvelope[Any], reason: DeadLetterReason, extra: dict
-    ) -> None:
+    ) -> OutgoingRecord | None:
         retries = 0
         while True:
             try:
-                await self._handler.on_dead_letter(envelope, reason)
-                return
+                return await self._handler.on_dead_letter(envelope, reason)
             except Exception as exc:
                 if not self._policy.can_retry(retries):
                     logger.error(
                         "dead letter hook failed",
                         extra={**extra, "errorType": type(exc).__name__, "retry": retries},
                     )
-                    return
+                    return None
                 retries += 1
                 delay = self._policy.delay(retries)
                 logger.warning(

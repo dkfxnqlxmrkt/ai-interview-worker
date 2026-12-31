@@ -14,7 +14,7 @@ AI Worker가 지켜야 하는 외부 계약(API·Kafka·DB)을 Confluence 설계
 
 **기계 검증 원본**은 backend `src/test/resources/contracts/`(JSON Schema 2020-12와 예시, README에 규칙)다. 1장 API·2장 이벤트 본문은 `tests/unit/test_contracts.py`(+ 통합 테스트의 `assert_contract`)가 이 폴더로 검증한다. 계약을 바꿀 때는 원본 문서 → backend 계약 폴더 → 이 레포 순서다(이 레포에서 계약 파일을 만들거나 고치지 않는다).
 
-마지막 동기화: 2026-12-30 (3-1 v16(2026-12-31), 3-2 v37(2026-12-31), 3-3 v28, 4-2 v6, 4-3 v2)
+마지막 동기화: 2026-12-30 (3-1 v16(2026-12-31), 3-2 v37(2026-12-31), 3-3 v28·7장은 v31(2026-12-31), 4-2 v6, 4-3 v2)
 
 ---
 
@@ -97,8 +97,13 @@ Core API는 본문을 해석하지 않고 상태 코드로만 처리한다(4xx·
 | --- | --- | --- | --- | --- |
 | `answer.submitted` | Core API | `sessionId` | `ai-answer-analyzer` (Worker) | `answer.submitted.dlq` |
 | `interview.completed` | Core API | `sessionId` | `ai-report-generator` (Worker) | `interview.completed.dlq` |
+| `scoring.requested` | Core API | `sessionId` | `ai-scoring-worker` (Worker) | `scoring.requested.dlq` |
+| `scoring.finished` | **Worker** | `sessionId` | `interview-scoring-result` (Core API) | `scoring.finished.dlq` |
+| `report.requested` | Core API | `sessionId` | `ai-report-worker` (Worker) | `report.requested.dlq` |
+| `report.finished` | **Worker** | `sessionId` | `interview-report-result` (Core API) | `report.finished.dlq` |
 | `report.generated` | **Worker**, Core API(분석 타임아웃 `FAILED`) | `userId` | 알림 서비스. 화면 알림은 그룹 없이, 이메일은 `notification-email` | `report.generated.dlq` |
 
+- `scoring.*`·`report.requested`·`report.finished`는 새 흐름이다(아래 "요청·결과 이벤트"). Core API 설정으로 켜기 전에는 요청이 오지 않는다. 그때까지 `answer.submitted`·`interview.completed`를 그대로 처리한다.
 - Worker는 `user.withdrawn`(회원 탈퇴)을 읽지 않는다. 면접 기록은 Core API가 이 이벤트를 받아 지운다(3-3 문서 3-1).
 - 위 토픽은 Core API가 선언한다(파티션 3, 복제 1. `user.withdrawn`은 계정 서비스가 선언·발행한다). **Worker는 토픽을 만들지 않고 자동 생성에 의존하지 않는다.**
 - DLQ 이름은 `<원본>.dlq`, 원본과 **같은 파티션**에 적재한다.
@@ -129,7 +134,26 @@ Core API는 본문을 해석하지 않고 상태 코드로만 처리한다(4xx·
 | `INTERVIEW_COMPLETED` | `sessionId, userId, occupation, experience, totalQuestions` (`SKIPPED` 제외 문항 수). 같은 세션에 재발행될 수 있음(아래 `finish` 재호출) |
 | `REPORT_GENERATED` (Worker 발행, 분석 타임아웃은 Core API) | `sessionId, userId, reportId, totalScore, status` — `status`는 `COMPLETED`/`FAILED`, `FAILED`면 `reportId`·`totalScore`는 `null` |
 
+### 요청·결과 이벤트 (3-3 문서 7장, AIS-106)
+
+Worker가 면접 DB 없이 채점·리포트를 계산해 결과를 이벤트로 돌려주는 흐름이다. 본문 원본은 backend `contracts/events/`의 JSON Schema다.
+
+| eventType | payload |
+| --- | --- |
+| `SCORING_REQUESTED` | `sessionId, qaLogId, occupation, experience, questionText, answerText, knowledgeId`(근거가 없으면 `null`) |
+| `SCORING_FINISHED` | `sessionId, qaLogId, requestId, status, score, feedback, summary, intents, emotions` |
+| `REPORT_REQUESTED` | `sessionId, occupation, experience, items[step, questionType, questionText, answerText, score, feedback], intentCounts, emotionCounts` |
+| `REPORT_FINISHED` | `sessionId, requestId, status, categoryScores, overallFeedback, strengths, weaknesses` (총점은 Core API가 계산) |
+
+- `status`는 `COMPLETED`/`FAILED`이고 `FAILED`면 결과 값이 모두 `null`이다. `requestId`는 요청의 `eventId`, `traceId`는 요청의 값, 결과의 `eventId`는 (요청 `eventId`, `status`)로 만든 uuid5다.
+- **면접 DB와 `processed_events`를 읽지도 쓰지도 않는다.** 같은 요청이 두 번 오면 다시 계산하고 Core API가 거른다. 모범 답안만 `knowledgeId`로 Worker DB에서 읽는다(`null`이거나 행이 없으면 모범 답안 없이 채점, 접속 실패는 재시도).
+- 재시도(1·2·4초)와 처리 예산(480초)은 옛 처리와 같다. 모두 실패하면 요청을 DLQ에 넣고 `FAILED` 결과를 보낸다. 형식이 잘못된 요청은 DLQ에만 넣는다.
+- **결과 발행이 확인된 뒤에만 오프셋을 커밋한다.** 발행이 실패하면 계산한 결과를 들고 발행만 다시 시도한다(1초부터 최대 30초 간격, 포기하지 않음). 발행 대기는 처리 예산에 넣지 않는다. 종료·리밸런스 때는 커밋하지 않고 끝내며, 다음 소유자가 처음부터 다시 처리한다.
+- 채점은 다음 질문이 저장된 뒤에 요청되므로 세션 대기와 3초 지연을 쓰지 않는다(Worker 결정: 옛 채점이 세션 대기를 마친 뒤와 같다). 리포트는 옛 처리처럼 3초 지연한다. 동시 1건·꼬리질문 우선·선점은 그대로다.
+
 ### 정합성 정책
+
+아래 1~3과 "Consumer별 처리"는 옛 처리(`answer.submitted`·`interview.completed`)의 규칙이다. 4의 재시도·DLQ는 새 처리에도 적용한다.
 
 1. **커밋 후 발행:** `report.generated`는 DB 커밋이 확정된 뒤 발행한다. Producer `acks=all`, `enable.idempotence=true`.
 2. **멱등성:** Worker의 두 Consumer는 비즈니스 로직과 **같은 트랜잭션**에서

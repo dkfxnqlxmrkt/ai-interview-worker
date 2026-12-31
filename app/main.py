@@ -8,7 +8,7 @@
   같은 인스턴스를 세션 게이트(`app.state.session_gate`, Kafka 런타임 `session_gate`)로도 쓴다.
   LLM 워밍업 실패는 기동을 막지 않는다(WARNING 로그). `LLM_PROVIDER=fake`면 워밍업하지 않는다.
   모델은 여기서 한 번만 로드한다. 종료 시 LLM Adapter·풀을 닫는다.
-- `KAFKA_CONSUMERS_ENABLED=true`면 마지막에 Kafka 런타임(Producer → Consumer 2개)을 백그라운드로
+- `KAFKA_CONSUMERS_ENABLED=true`면 마지막에 Kafka 런타임(Producer → Consumer 4개)을 백그라운드로
   띄운다. 기다리지 않으므로 Kafka 장애가 기동·질문 API를 막지 않는다(런타임이 백오프로 재연결).
   종료 시 가장 먼저 정지한다(Consumer 처리 취소·오프셋 미커밋 → Producer 정지).
   그 뒤 LLM·풀을 닫는다.

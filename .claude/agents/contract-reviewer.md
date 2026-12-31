@@ -36,6 +36,7 @@ model: sonnet
 - `interview.completed` DLQ 시 세션 `FAILED` + `report.generated(FAILED)`
 - 레이스 가드: `PENDING/ANALYZING` 대기, `PENDING`·`FAILED` 직접 채점, `SKIPPED` 제외, 이중 채점 방지
 - 재발행 이벤트(리포트 존재) 처리, `FAILED` → `COMPLETED` 복구
+- 새 흐름(`scoring.requested`·`report.requested`, contracts.md 2장 "요청·결과 이벤트"): 면접 DB·`processed_events`를 쓰지 않는가, 결과 발행이 확인되기 전에 커밋하는 경로가 없는가, 발행 실패가 LLM 재호출이나 `FAILED` 결과로 이어지지 않는가, 결과 본문이 스키마에 맞는가. 위의 멱등성·레이스 가드·세션 `FAILED` 항목은 옛 흐름에만 적용한다
 
 **DB**
 - Worker 쓰기 책임 밖의 컬럼을 쓰는 코드 (`grep`으로 UPDATE/INSERT 대상 전수 확인)

@@ -326,7 +326,7 @@ class ReportService:
         if row is None:  # 세션 삭제(회원 탈퇴)
             return
         try:
-            knowledge = await find_scoring_knowledge(self._knowledge, row)
+            knowledge = await find_scoring_knowledge(self._knowledge, row.knowledge_idx)
             request = build_evaluation_request(row, knowledge)
             evaluation = await self._llm.evaluate_answer(request)
             values = to_analysis_values(evaluation, request)

@@ -28,7 +28,7 @@ import logging
 from uuid import UUID
 
 from app.consumers.events import AnswerSubmittedPayload, InvalidEventError
-from app.db.interview_repository import AnalysisValues, PgInterviewRepository, QaLogForScoring
+from app.db.interview_repository import AnalysisValues, PgInterviewRepository
 from app.llm.base import AnswerEvaluation, AnswerEvaluationRequest, LLMAdapter
 from app.llm.priority import SessionGate
 from app.rag.base import KnowledgeItem, KnowledgeRepository
@@ -51,7 +51,7 @@ def to_analysis_values(
 ) -> AnalysisValues:
     """채점 결과 → 저장 값. 태그 번호는 LLM에 넘긴 request.answer_sentences로 매핑한다.
 
-    answer.submitted 경로와 리포트 워커 직접 채점 경로가 같이 쓴다.
+    answer.submitted, 리포트 워커 직접 채점, scoring.requested 경로가 같이 쓴다.
     """
     return AnalysisValues(
         score=to_score_decimal(evaluation.score),
@@ -63,15 +63,15 @@ def to_analysis_values(
 
 
 async def find_scoring_knowledge(
-    knowledge: KnowledgeRepository, row: QaLogForScoring
+    knowledge: KnowledgeRepository, knowledge_idx: int | None
 ) -> KnowledgeItem | None:
     """문항의 근거 지식. 번호가 NULL이거나 행이 없으면 None.
 
     DB 오류는 삼키지 않는다(모범 답안 없이 채점하지 않고 재시도로 보낸다).
     """
-    if row.knowledge_idx is None:
+    if knowledge_idx is None:
         return None
-    return await knowledge.find_by_idx(row.knowledge_idx)
+    return await knowledge.find_by_idx(knowledge_idx)
 
 
 def tag_counts(values: AnalysisValues) -> dict[str, int]:
@@ -124,7 +124,7 @@ class AnswerScoringService:
             return await self._skip(event_id, qa_log_id, row.analysis_status, log_extra)
 
         # claim 전에 읽는다. Worker DB 오류로 실패해도 문항이 ANALYZING으로 남지 않는다
-        knowledge = await find_scoring_knowledge(self._knowledge, row)
+        knowledge = await find_scoring_knowledge(self._knowledge, row.knowledge_idx)
 
         if not await self._repo.claim_for_analysis(qa_log_id):
             # 조회와 claim 사이에 다른 쪽(리포트 워커)이 끝냈다
