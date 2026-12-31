@@ -24,7 +24,7 @@ case "$FILE_PATH" in
     "$REPO"/migrations/*.py|"$REPO"/migrations/script.py.mako|"$REPO"/alembic.ini)
         exit 0 ;;
     */alembic/*|*/alembic.ini|*/migrations/*|*.sql)
-        echo "차단: 이 레포의 마이그레이션은 AI Worker 전용 DB용 migrations/*.py(Alembic)와 alembic.ini만 허용한다($FILE_PATH). 면접 DB 스키마의 원본은 backend Flyway다. 면접 DB 테스트 스키마는 backend의 V*.sql을 읽어 적용한다." >&2
+        echo "차단: 이 레포의 마이그레이션은 AI Worker 전용 DB용 migrations/*.py(Alembic)와 alembic.ini만 허용한다($FILE_PATH). 면접 DB 스키마의 원본은 backend Flyway다." >&2
         exit 2 ;;
 esac
 

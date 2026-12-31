@@ -14,7 +14,7 @@
 - 채점은 답변 문장의 의도(intent)·감정(emotion) 태그를 같은 호출에서 함께 출력하게 한다.
   답변을 문장 목록 `[1] ...`로도 주고 LLM은 문장 번호만 고른다(text를 다시 쓰지 않는다).
   의도는 채점 기준(근거 지식의 intent_category)에, 감정은 리포트 참고 분포에만 쓴다.
-  리포트 프롬프트에는 태그 text 없이 코드가 집계한 분포 수치만 넣는다.
+  리포트 프롬프트에는 태그 text 없이 요청에 담긴 분포 수치만 넣는다.
 """
 
 import re
@@ -330,7 +330,7 @@ def _format_counts(counts: dict, categories: tuple) -> str:
 
 
 def format_tag_distribution(request: ReportRequest) -> list[str]:
-    """저장된 답변 태그의 분포 절. 집계가 비어 있으면 그 줄을 뺀다(태그 text는 넣지 않는다).
+    """답변 태그의 분포 절. 집계가 비어 있으면 그 줄을 뺀다(태그 text는 넣지 않는다).
 
     예:
         답변 의도 분포(문장 수): 직무 technology 3·attitude 1

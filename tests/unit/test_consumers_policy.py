@@ -9,14 +9,14 @@ import pytest
 
 from app.consumers.events import (
     KST,
+    EventType,
     InvalidEventError,
-    ReportGeneratedPayload,
-    ReportStatus,
-    build_report_generated,
+    ReportFinishedPayload,
+    build_result,
 )
 from app.consumers.records import (
     build_dlq_record,
-    build_report_generated_record,
+    build_publish_record,
     dlq_headers,
     dlq_topic,
     header_value,
@@ -92,7 +92,7 @@ def test_capped_backoff():
 
 @dataclass
 class Record:
-    topic: str = "interview.completed"
+    topic: str = "report.requested"
     partition: int = 2
     offset: int = 41
     key: bytes | None = b"1024"
@@ -101,7 +101,7 @@ class Record:
 
 
 def test_dlq_topic_name():
-    assert dlq_topic("answer.submitted") == "answer.submitted.dlq"
+    assert dlq_topic("scoring.requested") == "scoring.requested.dlq"
 
 
 def test_header_value_is_case_insensitive_and_takes_last():
@@ -134,7 +134,7 @@ def test_dlq_headers_copy_original_and_replace_retry_count():
 def test_dlq_record_keeps_partition_key_and_value():
     record = Record(headers=[("X-Trace-Id", b"t"), ("X-Retry-Count", b"0")])
     dlq = build_dlq_record(record, 3)
-    assert dlq.topic == "interview.completed.dlq"
+    assert dlq.topic == "report.requested.dlq"
     assert dlq.partition == 2
     assert dlq.key == b"1024"
     assert dlq.value == record.value
@@ -149,36 +149,22 @@ def test_dlq_record_for_empty_value():
     assert dlq.key is None
 
 
-def test_report_generated_record_key_is_user_id():
-    source = uuid.uuid4()
-    envelope = build_report_generated(
-        source_event_id=source,
-        trace_id="trace-9",
-        payload=ReportGeneratedPayload(
-            session_id=1024,
-            user_id=77,
-            report_id=None,
-            total_score=None,
-            status=ReportStatus.FAILED,
-        ),
-        now=datetime(2026, 12, 3, 11, 40, 8, 123000, tzinfo=KST),
+def test_result_record_key_is_session_id():
+    envelope = build_result(
+        EventType.REPORT_FINISHED,
+        "trace-9",
+        ReportFinishedPayload(session_id=1024, request_id=uuid.uuid4(), status="FAILED"),
     )
-    record = build_report_generated_record(envelope)
-    assert record.topic == "report.generated"
-    assert record.key == b"77"
+    record = build_publish_record("report.finished", envelope, "1024")
+    assert record.topic == "report.finished"
+    assert record.key == b"1024"
     assert record.partition is None
     assert record.headers == publish_headers("trace-9", envelope.event_id)
     body = json.loads(record.value)
     assert body["eventId"] == str(envelope.event_id)
-    assert body["eventType"] == "REPORT_GENERATED"
-    assert body["occurredAt"] == "2026-12-03T11:40:08.123+09:00"
-    assert body["payload"] == {
-        "sessionId": 1024,
-        "userId": 77,
-        "reportId": None,
-        "totalScore": None,
-        "status": "FAILED",
-    }
+    assert body["eventType"] == "REPORT_FINISHED"
+    assert datetime.fromisoformat(body["occurredAt"]).utcoffset() == KST.utcoffset(None)
+    assert body["occurredAt"].endswith("+09:00")
 
 
 @pytest.mark.parametrize(

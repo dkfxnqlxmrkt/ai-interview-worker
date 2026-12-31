@@ -9,7 +9,7 @@
       "pattern": "^app/consumers/"
     },
     {
-      "title": "DB 쓰기 (Worker 쓰기 책임 범위 확인)",
+      "title": "DB 접속 (Worker 전용 DB, 읽기만)",
       "pattern": "^app/db/"
     },
     {

@@ -1,9 +1,6 @@
 """PostgreSQL로 LLM 게이트를 전체 Pod에 공유한다 (AIS-64). 테이블·DDL은 쓰지 않는다.
 
-연결은 Worker DB(`WORKER_DB_*`, 없으면 `DB_*`)에 맺는다. 세션 상태(`PgInterviewRepository`)만
-면접 DB 풀로 읽는다.
-
-연결(Pod당 2개, 일반 풀과 별개. 채점·꼬리질문이 풀을 나눠 쓰지 않게):
+Worker DB 연결(Pod당 2개, 일반 풀과 별개. 채점·꼬리질문이 풀을 나눠 쓰지 않게):
 - command: advisory lock 획득·반납, `pg_notify` 발행. 세션 잠금이라 이 연결이 끊기면
   PostgreSQL이 잠금을 푼다(Pod 비정상 종료 포함. 네트워크 단절은 keepalive로 약 25초).
 - listener: `LISTEN` 전용. `notifies()`가 연결을 계속 점유하므로 command와 나눈다.
@@ -40,12 +37,10 @@ from psycopg import AsyncConnection
 from psycopg.conninfo import make_conninfo
 
 from app.core.config import Settings
-from app.db.interview_repository import PgInterviewRepository
 from app.db.pool import build_conninfo
 from app.llm.coordination import (
     LocalCoordinator,
     Release,
-    SessionWaitResult,
     TokenCallback,
 )
 
@@ -62,8 +57,6 @@ HEARTBEAT_SECONDS = 10.0
 COMMAND_TIMEOUT_SECONDS = 2.0
 CONNECT_TIMEOUT_SECONDS = 3
 
-SESSION_IN_PROGRESS = "IN_PROGRESS"
-
 
 class _Unavailable(Exception):
     """command 연결을 쓸 수 없다."""
@@ -72,7 +65,7 @@ class _Unavailable(Exception):
 def build_gate_conninfo(settings: Settings) -> str:
     """Worker DB 접속 정보 + 끊긴 연결을 양쪽이 빨리 알아채게 하는 keepalive."""
     return make_conninfo(
-        build_conninfo(settings.for_worker_db()),
+        build_conninfo(settings),
         application_name=APPLICATION_NAME,
         connect_timeout=CONNECT_TIMEOUT_SECONDS,
         keepalives_idle=10,
@@ -86,11 +79,8 @@ def build_gate_conninfo(settings: Settings) -> str:
 
 
 class PgCoordinator:
-    def __init__(
-        self, conninfo: str, repository: PgInterviewRepository, *, concurrency: int
-    ) -> None:
+    def __init__(self, conninfo: str, *, concurrency: int) -> None:
         self._conninfo = conninfo
-        self._repo = repository
         self._local = LocalCoordinator(concurrency)
         self._instance = uuid.uuid4().hex
         self._on_started: TokenCallback = lambda token: None
@@ -310,23 +300,3 @@ class PgCoordinator:
             self._on_started(token)
         elif event == "end":
             self._on_finished(token)
-
-    # --- 세션 ---
-
-    async def session_released(
-        self, session_id: int, answered_step: int
-    ) -> SessionWaitResult | None:
-        try:
-            progress = await self._repo.get_session_progress(session_id)
-        except Exception as exc:
-            self._mark_down("session", exc)
-            return None
-        self._down.discard("session")
-        if progress is None:
-            return None
-        status, last_step = progress
-        if last_step is not None and last_step > answered_step:
-            return SessionWaitResult.SERVED
-        if status != SESSION_IN_PROGRESS:
-            return SessionWaitResult.FINISHED
-        return None

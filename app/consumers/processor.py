@@ -11,26 +11,21 @@
   `asyncio.timeout`을 걸어 취소한다(아래 "취소 안전성"). 다음 재시도 대기가 예산을 넘기면
   기다리지 않고 바로 DLQ.
 - DLQ 적재 성공 → ERROR 로그(dlqTopic 포함) → DLQ 훅(사유 전달) → COMMIT.
-  훅은 사유를 보고 할 일을 정한다(answer.submitted는 계약 위반이면 아무것도 하지 않는다).
+  훅은 사유를 보고 할 일을 정한다(계약 위반이면 아무것도 하지 않는다).
   DLQ 적재 실패 → REDELIVER(오프셋 미커밋, 같은 메시지를 다시 처리).
-- DLQ 훅(세션 FAILED·FAILED 발행 등)도 같은 정책으로 재시도한다. 소진하면 ERROR 로그를 남기고
+- DLQ 훅도 같은 정책으로 재시도한다. 소진하면 ERROR 로그를 남기고
   COMMIT한다 — 원본은 이미 DLQ에 있고, 세션은 Core API 분석 타임아웃이 FAILED로 정리한다.
-- 핸들러나 DLQ 훅이 결과 레코드를 돌려주면(scoring.requested·report.requested) 발행이 확인될
-  때까지 레코드를 들고 발행만 다시 시도하고(1s부터 최대 30s 간격), 확인된 뒤에 COMMIT한다.
+- 핸들러나 DLQ 훅이 결과 레코드를 돌려주면 발행이 확인될 때까지 레코드를 들고
+  발행만 다시 시도하고(1s부터 최대 30s 간격), 확인된 뒤에 COMMIT한다.
   포기하지 않으며 처리 예산에 넣지 않는다(발행 실패가 FAILED 결과나 LLM 재호출로 이어지지 않는다).
   기다리는 동안에도 poll은 계속된다(runner.py). 종료·리밸런스로 취소되면 커밋하지 않는다.
 - 로그에는 답변·LLM 원문·예외 메시지를 넣지 않는다(오류 유형 이름만).
 
 ## 취소 안전성 (예산 초과로 시도를 취소할 때)
-- DB: 쓰기는 모두 `transaction()` 블록 안이다. 취소되면 psycopg가 서버에 쿼리 취소를 보내고
-  블록이 롤백한다. COMMIT 도중 취소돼 실제로는 커밋된 경우에도 결과는 "커밋 후 실패"와 같다
-  (processed_events가 남아 재처리 시 DUPLICATE/REPUBLISH, DLQ 훅이 COMPLETED를 다시 알린다).
-- 문항: LLM 호출 중 취소되면 claim한 문항이 ANALYZING으로 남는다. ANALYZING은 answer 재처리·
-  리포트 워커 모두 다시 claim할 수 있고, answer DLQ 훅은 ANALYZING을 FAILED로 바꾼다.
-  리포트 워커의 직접 채점은 취소될 때 문항을 FAILED로 돌려놓아 재전달이 레이스 가드(60s)를
-  기다리지 않게 한다(인수할 때 이미 ANALYZING이던 문항과 프로세스 강제 종료는 제외).
-- 발행: 브로커 버퍼에 들어간 레코드가 늦게 전송될 수 있으나 eventId가 결정적이라 중복은 걸러진다
-  (이메일은 알림 서비스의 processed_events, 화면 알림은 프론트엔드의 SSE id).
+- 처리는 상태를 저장하지 않는다(DB는 읽기만). 취소된 시도는 버리면 되고, 다시 처리하면 처음부터
+  계산한다.
+- 결과 발행은 예산 밖이라 예산 초과로 취소되지 않는다. 종료·리밸런스로 끊긴 발행이 늦게 전송되거나
+  다시 나가도 eventId가 결정적이라 Core API가 중복을 거른다.
 - 바깥 취소(리밸런스·종료)는 `asyncio.timeout`이 TimeoutError로 바꾸지 않으므로 그대로 전파된다.
 """
 

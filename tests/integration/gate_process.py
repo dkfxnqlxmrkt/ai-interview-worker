@@ -28,7 +28,7 @@ class RecordingLLM(FakeLLMAdapter):
 
 async def main(config: dict) -> None:
     inner = RecordingLLM()
-    coordinator = PgCoordinator(config["conninfo"], None, concurrency=1)
+    coordinator = PgCoordinator(config["conninfo"], concurrency=1)
     adapter = PriorityLLMAdapter(
         inner,
         background_concurrency=1,

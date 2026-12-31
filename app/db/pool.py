@@ -1,5 +1,4 @@
-"""PostgreSQL 비동기 커넥션 풀 (psycopg3). 면접 DB용 하나를 열고, `WORKER_DB_NAME`이 있으면
-Worker DB용을 하나 더 연다(`create_pool(settings.for_worker_db())`).
+"""AI Worker 전용 DB(`WORKER_DB_*`)의 비동기 커넥션 풀 (psycopg3).
 
 - `create_pool`은 열지 않은 풀을 만든다. lifespan에서 `await pool.open()` / `await pool.close()`.
 - 새 커넥션마다 pgvector 타입을 등록한다(`vector` ↔ numpy 배열).
@@ -31,11 +30,11 @@ async def _configure(conn: AsyncConnection) -> None:
 def build_conninfo(settings: Settings) -> str:
     """값에 공백·따옴표가 있어도 안전하게 이스케이프한 conninfo 문자열."""
     return make_conninfo(
-        host=settings.db_host,
-        port=settings.db_port,
-        dbname=settings.db_name,
-        user=settings.db_user,
-        password=settings.db_password.get_secret_value(),
+        host=settings.worker_db_host,
+        port=settings.worker_db_port,
+        dbname=settings.worker_db_name,
+        user=settings.worker_db_user,
+        password=settings.worker_db_password.get_secret_value(),
         options=f"-c statement_timeout={settings.db_statement_timeout_ms}",
     )
 
@@ -54,9 +53,9 @@ def create_pool(settings: Settings) -> AsyncConnectionPool:
     logger.info(
         "db pool created",
         extra={
-            "dbHost": settings.db_host,
-            "dbPort": settings.db_port,
-            "dbName": settings.db_name,
+            "dbHost": settings.worker_db_host,
+            "dbPort": settings.worker_db_port,
+            "dbName": settings.worker_db_name,
             "poolMinSize": settings.db_pool_min_size,
             "poolMaxSize": settings.db_pool_max_size,
             "poolTimeoutSeconds": settings.db_pool_timeout_seconds,

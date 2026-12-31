@@ -1,6 +1,6 @@
 """AIS-64: 여러 게이트 인스턴스(Pod)가 PostgreSQL로 조율하는지 확인한다.
 
-인스턴스마다 Worker DB에 자기 연결 2개를 쓴다. 세션 상태만 면접 DB(`pool`)에서 읽는다.
+인스턴스마다 Worker DB에 자기 연결 2개를 쓴다.
 실제 시계를 쓰므로 대기 설정만 짧게 둔다.
 """
 
@@ -15,13 +15,10 @@ import psycopg
 import pytest
 import pytest_asyncio
 
-from app.db.interview_repository import PgInterviewRepository
-from app.llm.coordination import SessionWaitResult
 from app.llm.fake import FakeLLMAdapter
 from app.llm.pg_coordination import APPLICATION_NAME, PgCoordinator, build_gate_conninfo
 from app.llm.priority import PriorityLLMAdapter
 from tests.integration.conftest import REPO_ROOT
-from tests.integration.test_interview_repository_pg import seed_session
 from tests.unit.test_llm_priority import EVALUATION, FOLLOW_UP
 
 pytestmark = pytest.mark.integration
@@ -62,15 +59,14 @@ class SlowLLM(FakeLLMAdapter):
 
 
 class Pod:
-    def __init__(self, conninfo, repo, shared, *, seconds, quiet=0.0, session_wait=30.0):
+    def __init__(self, conninfo, shared, *, seconds, quiet=0.0):
         self.llm = SlowLLM(shared, seconds)
-        self.coordinator = PgCoordinator(conninfo, repo, concurrency=1)
+        self.coordinator = PgCoordinator(conninfo, concurrency=1)
         self.gate = PriorityLLMAdapter(
             self.llm,
             background_concurrency=1,
             background_delay_seconds=0,
             background_quiet_seconds=quiet,
-            session_wait_seconds=session_wait,
             coordinator=self.coordinator,
         )
 
@@ -81,16 +77,14 @@ class Pod:
 
 
 @pytest_asyncio.fixture
-async def pods(pool, postgres, worker_db):
+async def pods(worker_db):
     """`await pods(n, seconds=...)`로 Pod n개를 띄운다."""
-    conninfo = build_gate_conninfo(postgres.settings(**worker_db.as_worker_db()))
+    conninfo = build_gate_conninfo(worker_db.settings())
     async with AsyncExitStack() as stack:
 
         async def create(count, **kwargs):
             shared = SharedOllama()
-            created = [
-                Pod(conninfo, PgInterviewRepository(pool), shared, **kwargs) for _ in range(count)
-            ]
+            created = [Pod(conninfo, shared, **kwargs) for _ in range(count)]
             for pod in created:
                 stack.push_async_callback(pod.gate.aclose)
                 await pod.gate.start()
@@ -119,8 +113,8 @@ async def test_only_one_evaluation_runs_across_pods(pods):
     assert [p.llm.started for p in created] == [2, 2, 2]
 
 
-async def test_only_one_evaluation_runs_across_processes(postgres, worker_db):
-    conninfo = build_gate_conninfo(postgres.settings(**worker_db.as_worker_db()))
+async def test_only_one_evaluation_runs_across_processes(worker_db):
+    conninfo = build_gate_conninfo(worker_db.settings())
     config = json.dumps({"conninfo": conninfo, "calls": 2}).encode() + b"\n"
 
     async def run() -> list[list[float]]:
@@ -182,40 +176,6 @@ async def test_follow_up_on_other_pod_preempts_evaluation(pods):
     async with asyncio.timeout(10):
         await scoring
     assert (a.llm.started, a.llm.cancelled) == (2, 1)
-
-
-@pytest.mark.parametrize(
-    ("statuses", "session_status", "expected"),
-    [
-        (["PENDING", "PENDING"], "IN_PROGRESS", SessionWaitResult.SERVED),
-        (["PENDING"], "ANALYZING", SessionWaitResult.FINISHED),
-        (["PENDING"], "FAILED", SessionWaitResult.FINISHED),
-        (["PENDING"], "IN_PROGRESS", SessionWaitResult.TIMEOUT),
-    ],
-)
-async def test_session_wait_uses_database(pods, postgres, statuses, session_status, expected):
-    """다음 질문·종료를 다른 Pod가 받아 메모리 기록이 없어도 DB로 푼다. 재시도도 같다."""
-    [pod], _ = await pods(1, seconds=0, session_wait=0.5)
-    _, session_idx, _ = seed_session(postgres.conninfo, statuses, session_status=session_status)
-    for _attempt in range(2):
-        started = time.monotonic()
-        assert await pod.gate.wait_for_next_question(session_idx, 1) == expected
-        elapsed = time.monotonic() - started
-        assert elapsed >= 0.5 if expected == SessionWaitResult.TIMEOUT else elapsed < 0.4
-
-
-async def test_session_finished_while_waiting(pods, postgres):
-    [pod], _ = await pods(1, seconds=0)
-    _, session_idx, _ = seed_session(postgres.conninfo, ["PENDING"], session_status="IN_PROGRESS")
-    waiting = asyncio.create_task(pod.gate.wait_for_next_question(session_idx, 1))
-    await asyncio.sleep(0.2)
-    assert not waiting.done()
-    with psycopg.connect(postgres.conninfo, autocommit=True) as conn:
-        conn.execute(
-            "UPDATE interview_sessions SET status = 'ANALYZING' WHERE idx = %s", (session_idx,)
-        )
-    async with asyncio.timeout(3):
-        assert await waiting == SessionWaitResult.FINISHED
 
 
 async def test_lost_lock_connection_lets_other_pod_proceed(pods, worker_db):

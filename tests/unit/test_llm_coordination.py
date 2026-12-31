@@ -1,4 +1,4 @@
-"""AIS-64 게이트 조율: 자리 대기 상한, 다른 Pod의 꼬리질문, DB 세션 판정. 가짜 시계를 쓴다."""
+"""AIS-64 게이트 조율: 자리 대기 상한, 다른 Pod의 꼬리질문. 가짜 시계를 쓴다."""
 
 import asyncio
 import logging
@@ -7,8 +7,8 @@ import pytest
 from psycopg.conninfo import conninfo_to_dict
 
 from app.core.config import Settings
-from app.core.deadline import bind_processing_deadline, bind_reservation
-from app.llm.coordination import LocalCoordinator, SessionWaitResult
+from app.core.deadline import bind_processing_deadline
+from app.llm.coordination import LocalCoordinator
 from app.llm.factory import create_llm_adapter, wrap_with_priority
 from app.llm.pg_coordination import PgCoordinator
 from app.llm.priority import PriorityLLMAdapter
@@ -20,18 +20,14 @@ BYPASS_MESSAGE = "LLM 백그라운드 자리 대기 상한 도달, 자리 없이
 
 
 class RemoteCoordinator(LocalCoordinator):
-    """다른 Pod의 알림과 DB 세션 상태를 테스트가 직접 넣는다."""
+    """다른 Pod의 알림을 테스트가 직접 넣는다."""
 
     def __init__(self, time_: FakeTime) -> None:
         super().__init__(1, clock=time_.clock, sleep=time_.sleep)
-        self.session_result: SessionWaitResult | None = None
 
     def attach(self, on_started, on_finished) -> None:
         self.remote_start = on_started
         self.remote_end = on_finished
-
-    async def session_released(self, session_id, answered_step):
-        return self.session_result
 
 
 class TimedLLM(PreemptibleLLM):
@@ -63,10 +59,10 @@ def bypasses(caplog):
     return [r for r in caplog.records if r.getMessage() == BYPASS_MESSAGE]
 
 
-def start(adapter, time_, call="evaluate_answer", *, reserved=(0.0, 0), budget=BUDGET):
-    """Kafka 메시지 처리처럼 데드라인·예약을 바인딩하고 호출을 시작한다."""
+def start(adapter, time_, call="evaluate_answer", *, budget=BUDGET):
+    """Kafka 메시지 처리처럼 데드라인을 바인딩하고 호출을 시작한다."""
     request = REPORT if call == "generate_report" else EVALUATION
-    with bind_processing_deadline(time_.now + budget), bind_reservation(*reserved):
+    with bind_processing_deadline(time_.now + budget):
         return asyncio.create_task(getattr(adapter, call)(request))
 
 
@@ -91,32 +87,32 @@ async def test_queue_within_limit_never_overlaps(caplog):
 async def test_limit_reached_proceeds_without_slot_and_does_not_release_it(caplog):
     time_ = FakeTime()
     inner = PreemptibleLLM()
-    adapter = make(inner, time_, delay=3.0, evaluation_timeout_seconds=60)
-    holder = asyncio.create_task(adapter.evaluate_answer(EVALUATION))  # 데드라인 없음
+    adapter = make(inner, time_, delay=3.0, report_timeout_seconds=60)
+    holder = asyncio.create_task(adapter.generate_report(REPORT))  # 데드라인 없음
     await settle()
     await time_.advance(3)
-    assert inner.started == ["evaluate"]
+    assert inner.started == ["report"]
 
-    waiting = start(adapter, time_)
+    waiting = start(adapter, time_, "generate_report")
     await settle()
     await time_.advance(356.9)  # 480 - (63 + 60) = 357
     assert bypasses(caplog) == []
     await time_.advance(0.1)
     [record] = bypasses(caplog)
     assert record.levelno == logging.WARNING
-    assert record.llmOperation == "evaluate_answer"
+    assert record.llmOperation == "generate_report"
     assert record.llmSlotWaitMs == 357000
     assert record.llmRemainingBudgetMs == 123000
     await time_.advance(3)  # 자리가 없어도 시작 전 대기는 지킨다
-    assert inner.started == ["evaluate", "evaluate"]
+    assert inner.started == ["report", "report"]
 
     # 자리 없이 실행한 호출이 끝나도 holder의 자리를 반납하지 않는다
     waiting.cancel()
     await settle()
-    third = asyncio.create_task(adapter.evaluate_answer(EVALUATION))
+    third = asyncio.create_task(adapter.generate_report(REPORT))
     await settle()
     await time_.advance(10)
-    assert inner.started == ["evaluate", "evaluate"]
+    assert inner.started == ["report", "report"]
 
     inner.background_gate.set()
     await holder
@@ -164,9 +160,9 @@ async def test_bypassed_call_follows_same_preemption_rule(caplog, quiet, cancell
         follow_up_timeout_seconds=1.0,
         background_max_wait_seconds=10.0,
     )
-    holder = asyncio.create_task(adapter.evaluate_answer_after_session_wait(EVALUATION))
+    holder = asyncio.create_task(adapter.evaluate_answer(EVALUATION))
     await settle()
-    waiting = start(adapter, time_, "evaluate_answer_after_session_wait", budget=73.0)
+    waiting = start(adapter, time_, "evaluate_answer", budget=73.0)
     await settle()
     assert len(bypasses(caplog)) == 1
     assert inner.started == ["evaluate", "evaluate"]
@@ -192,19 +188,18 @@ async def test_no_deadline_waits_without_limit(caplog):
     await asyncio.gather(holder, waiting)
 
 
-async def test_report_recovery_tries_slot_once_even_if_limit_is_negative(caplog):
-    """직접 채점 2문항 복구: 상한이 0 이하여도 빈 자리는 잡고, 차 있으면 바로 진행한다."""
+async def test_slot_is_tried_once_even_if_limit_is_negative(caplog):
+    """상한이 0 이하여도 빈 자리는 잡고, 차 있으면 바로 진행한다."""
     time_ = FakeTime()
     inner = PreemptibleLLM()
     adapter = make(inner, time_, delay=3.0)
-    recovery = {"reserved": (60.0 + 120.0, 2), "budget": 420.0}
 
-    first = start(adapter, time_, **recovery)
+    first = start(adapter, time_, "generate_report", budget=100.0)
     await settle()
     assert adapter._coordinator._semaphore.locked()  # 빈 자리를 잡았다
     assert bypasses(caplog) == []
 
-    second = start(adapter, time_, **recovery)
+    second = start(adapter, time_, "generate_report", budget=100.0)
     await settle()
     [record] = bypasses(caplog)
     assert record.llmSlotWaitMs == 0
@@ -270,21 +265,6 @@ async def test_lost_remote_end_expires():
     await background
 
 
-async def test_session_released_by_shared_state():
-    time_ = FakeTime()
-    adapter, remote = remote_gate(time_, PreemptibleLLM())
-    waiting = asyncio.create_task(adapter.wait_for_next_question(1, 1))
-    await settle()
-    await time_.advance(5)
-    assert not waiting.done()
-    remote.session_result = SessionWaitResult.SERVED
-    await time_.advance(1)
-    assert await waiting == SessionWaitResult.SERVED
-    # 재시도: 이미 풀린 세션은 시간을 쓰지 않는다
-    assert await adapter.wait_for_next_question(1, 1) == SessionWaitResult.SERVED
-    assert time_.now == 6
-
-
 # --- 조립 -------------------------------------------------------------------------
 
 
@@ -293,25 +273,20 @@ async def test_session_released_by_shared_state():
 )
 async def test_only_real_provider_uses_postgres(provider, expected):
     settings = Settings(llm_provider=provider)
-    wrapped = wrap_with_priority(create_llm_adapter(settings), settings, object())
+    wrapped = wrap_with_priority(create_llm_adapter(settings), settings)
     assert type(wrapped._coordinator) is expected
     await wrapped.aclose()
 
 
-@pytest.mark.parametrize(
-    ("worker_db", "expected"),
-    [
-        ({}, ("interview", "app")),
-        ({"worker_db_name": "worker"}, ("worker", "ai_interview_worker")),
-    ],
-)
-def test_gate_connects_to_worker_db(worker_db, expected):
-    settings = Settings(llm_provider="ollama", db_name="interview", db_user="app", **worker_db)
-    pool = object()
-    coordinator = wrap_with_priority(create_llm_adapter(settings), settings, pool)._coordinator
+def test_gate_connects_to_worker_db():
+    settings = Settings(llm_provider="ollama", worker_db_host="pg")
+    coordinator = wrap_with_priority(create_llm_adapter(settings), settings)._coordinator
     conninfo = conninfo_to_dict(coordinator._conninfo)
-    assert (conninfo["dbname"], conninfo["user"]) == expected
-    assert coordinator._repo._pool is pool  # 세션 상태는 면접 DB 풀로 읽는다
+    assert (conninfo["dbname"], conninfo["user"]) == (
+        "ai_interview_worker",
+        "ai_interview_worker",
+    )
+    assert conninfo["host"] == "pg"
 
 
 async def test_follow_up_works_while_database_is_down(caplog):
@@ -319,7 +294,7 @@ async def test_follow_up_works_while_database_is_down(caplog):
     inner = PreemptibleLLM()
     inner.follow_up_gate.set()
     inner.background_gate.set()
-    coordinator = PgCoordinator("host=127.0.0.1 port=1 dbname=x", None, concurrency=1)
+    coordinator = PgCoordinator("host=127.0.0.1 port=1 dbname=x", concurrency=1)
     adapter = PriorityLLMAdapter(
         inner,
         background_concurrency=1,

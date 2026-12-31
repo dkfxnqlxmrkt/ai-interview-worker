@@ -1,9 +1,9 @@
 """레포 간 계약(JSON Schema) 검증 도우미 (AIS-31).
 
 - 계약 원본은 backend `src/test/resources/contracts/`다(README 참고). 이 레포는 읽기만 한다.
-  Flyway 마이그레이션과 같이 워크스페이스 상대 경로(`../ai-interview-backend/...`)로 찾는다.
+  워크스페이스 상대 경로(`../ai-interview-backend/...`)로 찾는다.
   CI는 backend `develop`을 같은 위치에 sparse checkout한다.
-- 폴더가 없으면: 로컬은 사유를 남기고 건너뛴다(마이그레이션과 같은 처리). CI(`CI` 환경변수,
+- 폴더가 없으면: 로컬은 사유를 남기고 건너뛴다. CI(`CI` 환경변수,
   GitHub Actions가 `true`로 둔다)에서는 실패시킨다. 조용히 건너뛰면 계약 검증이 사라진다.
 - 스키마는 파일마다 독립이다(`$ref` 없음). Draft 2020-12 + FormatChecker로 검증한다.
 - 예시 → 스키마: `<영역>/examples/<이름>[--<분기>].json` → `<영역>/<이름>.schema.json`.
@@ -46,7 +46,7 @@ def load_json(path: Path) -> Any:
 
 @cache
 def validator(schema: str) -> Draft202012Validator:
-    """`schema`는 계약 폴더 기준 상대 경로 (예: `events/report.generated.schema.json`)."""
+    """`schema`는 계약 폴더 기준 상대 경로 (예: `events/report.finished.schema.json`)."""
     document = load_json(require_contracts() / schema)
     Draft202012Validator.check_schema(document)
     return Draft202012Validator(document, format_checker=FormatChecker())
@@ -75,5 +75,5 @@ def schema_for_example(example: Path) -> str:
 
 
 def example(area: str, name: str) -> Any:
-    """예시 본문 (예: `example("events", "report.generated--failed")`)."""
+    """예시 본문 (예: `example("events", "report.finished--failed")`)."""
     return load_json(require_contracts() / area / "examples" / f"{name}.json")

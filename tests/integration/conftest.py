@@ -1,19 +1,14 @@
 """통합 테스트 공용 fixture.
 
-- 세션 범위로 `pgvector/pgvector:pg17` 컨테이너 1개를 띄우고 배포와 같이 DB를 둘로 나눈다(AIS-105).
-  - 면접 DB(`postgres`, `pool`): backend Flyway SQL(`../ai-interview-backend/.../V*.sql`)을 버전
-    번호 순으로 적용한다. 옛 `interview_knowledge`는 비워 둔다. 지식 조회가 옛 테이블을
-    읽으면 테스트가 실패한다.
-  - Worker DB(`worker_db`, `worker_pool`, `knowledge_repo`): 관리자 권한이 없는 계정으로 이 레포의
-    Alembic을 실행해 만든다. 지식 시드(`insert_knowledge`)는 여기에만 넣는다.
+- 세션 범위로 `pgvector/pgvector:pg17` 컨테이너 1개를 띄운다. `postgres`는 DB·계정을 만드는
+  관리자 접속이고, Worker DB(`worker_db`, `worker_pool`, `knowledge_repo`)는 관리자 권한이 없는
+  계정으로 이 레포의 Alembic을 실행해 만든다. 이름과 계정은 배포와 같은 설정 기본값이다.
 - 컨테이너는 이 테스트 세션 전용이다. 그래도 모듈마다 직군·경력 조합을 나눠 써서 서로의
   데이터에 의존하지 않게 한다. (조합 배정은 아래 COMBO_* 상수)
-- Docker나 backend 레포가 없으면 사유를 남기고 건너뛴다.
+- Docker가 없으면 사유를 남기고 건너뛴다.
 """
 
-import itertools
 import os
-import re
 import subprocess
 import sys
 from collections.abc import AsyncIterator, Callable, Iterator, Sequence
@@ -33,18 +28,14 @@ from app.db.pool import create_pool
 from app.rag.repository import PgKnowledgeRepository
 
 POSTGRES_IMAGE = "pgvector/pgvector:pg17"
-DB_NAME = "ai_interview_test"
-DB_USER = "worker_test"
-DB_PASSWORD = "worker_test_pw"
+ADMIN_DB_NAME = "admin_test"
+ADMIN_USER = "admin_test"
+ADMIN_PASSWORD = "admin_test_pw"
+WORKER_DB_NAME = "ai_interview_worker"
 WORKER_ROLE = "ai_interview_worker"
 WORKER_PASSWORD = "worker_only_pw"
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-MIGRATION_DIR = (
-    REPO_ROOT.parent / "ai-interview-backend" / "src" / "main" / "resources" / "db" / "migration"
-)
-_VERSION = re.compile(r"^V(\d+)__.+\.sql$")
-
 # 모듈별 직군·경력 조합 배정 (같은 컨테이너를 쓰므로 겹치지 않게 한다)
 COMBO_REPO_SQL = (Occupation.ICT, Experience.EXPERIENCED)  # test_rag_repository_pg: SQL 검증
 COMBO_REPO_OTHER_EXP = (Occupation.ICT, Experience.NEW)  # 같은 직군, 다른 경력 (필터 확인)
@@ -52,23 +43,6 @@ COMBO_REPO_OTHER_OCC = (Occupation.BM, Experience.EXPERIENCED)  # 다른 직군,
 COMBO_SEMANTIC = (Occupation.PS, Experience.EXPERIENCED)  # 실제 모델 유사도 정렬
 COMBO_E2E = (Occupation.RND, Experience.EXPERIENCED)  # 엔드투엔드
 COMBO_EMPTY = (Occupation.MM, Experience.NEW)  # 아무도 시드하지 않는다
-
-_user_numbers = itertools.count(1)
-
-
-def next_user_idx() -> int:
-    """테스트끼리 겹치지 않는 회원 번호. 회원 테이블은 계정 서비스에 있어 행을 만들지 않는다."""
-    return next(_user_numbers)
-
-
-def migration_files(directory: Path = MIGRATION_DIR) -> list[Path]:
-    """`V{n}__*.sql`을 n(정수) 오름차순으로. 문자열 정렬이면 V10이 V2보다 앞선다."""
-    files = []
-    for path in directory.glob("V*.sql"):
-        match = _VERSION.match(path.name)
-        if match:
-            files.append((int(match.group(1)), path))
-    return [path for _, path in sorted(files)]
 
 
 def _docker_unavailable_reason() -> str | None:
@@ -99,36 +73,18 @@ class DbInfo:
             password=self.password,
         )
 
-    def settings(self, **overrides) -> Settings:
-        return Settings(
-            db_host=self.host,
-            db_port=self.port,
-            db_name=self.dbname,
-            db_user=self.user,
-            db_password=self.password,
-            **overrides,
-        )
-
-    def env(self, prefix: str = "") -> dict[str, str]:
-        """`DB_*`(접두어를 주면 `WORKER_DB_*`) 환경변수."""
+    def env(self) -> dict[str, str]:
+        """`WORKER_DB_*` 환경변수."""
         return {
-            f"{prefix}DB_HOST": self.host,
-            f"{prefix}DB_PORT": str(self.port),
-            f"{prefix}DB_NAME": self.dbname,
-            f"{prefix}DB_USER": self.user,
-            f"{prefix}DB_PASSWORD": self.password,
+            "WORKER_DB_HOST": self.host,
+            "WORKER_DB_PORT": str(self.port),
+            "WORKER_DB_NAME": self.dbname,
+            "WORKER_DB_USER": self.user,
+            "WORKER_DB_PASSWORD": self.password,
         }
 
-    def as_worker_db(self) -> dict[str, Any]:
-        """면접 DB의 `settings(...)`에 넘길 `worker_db_*` 값."""
-        return {key.lower(): value for key, value in self.env("WORKER_").items()}
-
-
-def apply_flyway(conninfo: str) -> None:
-    with psycopg.connect(conninfo, autocommit=True) as conn:
-        for path in migration_files():
-            # 파라미터 없는 execute는 simple query 프로토콜이라 여러 문장을 한 번에 실행한다.
-            conn.execute(path.read_text(encoding="utf-8"))
+    def settings(self, **overrides) -> Settings:
+        return Settings(**{key.lower(): value for key, value in self.env().items()}, **overrides)
 
 
 def start_alembic(cwd: Path, env: dict[str, str], *args: str) -> subprocess.Popen[str]:
@@ -141,7 +97,7 @@ def start_alembic(cwd: Path, env: dict[str, str], *args: str) -> subprocess.Pope
     return subprocess.Popen(
         [sys.executable, "-m", "alembic", "-c", str(REPO_ROOT / "alembic.ini"), *args],
         cwd=cwd,
-        env={**base, "DB_PASSWORD": "unused", **env},
+        env={**base, **env},
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
         text=True,
@@ -156,10 +112,6 @@ def run_alembic(cwd: Path, env: dict[str, str], *args: str) -> tuple[int, str]:
 
 @pytest.fixture(scope="session")
 def postgres_container() -> Iterator[Any]:
-    if not MIGRATION_DIR.is_dir():
-        pytest.skip(f"backend Flyway 마이그레이션 디렉터리가 없다: {MIGRATION_DIR}")
-    if not migration_files():
-        pytest.skip(f"V*.sql 마이그레이션이 없다: {MIGRATION_DIR}")
     reason = _docker_unavailable_reason()
     if reason:
         pytest.skip(reason)
@@ -170,7 +122,7 @@ def postgres_container() -> Iterator[Any]:
         from testcontainers.postgres import PostgresContainer
 
     container = PostgresContainer(
-        POSTGRES_IMAGE, username=DB_USER, password=DB_PASSWORD, dbname=DB_NAME
+        POSTGRES_IMAGE, username=ADMIN_USER, password=ADMIN_PASSWORD, dbname=ADMIN_DB_NAME
     )
     with container:
         yield container
@@ -178,16 +130,14 @@ def postgres_container() -> Iterator[Any]:
 
 @pytest.fixture(scope="session")
 def postgres(postgres_container) -> DbInfo:
-    """면접 DB. 계정은 컨테이너의 관리자다."""
-    info = DbInfo(
+    """DB와 계정을 만드는 관리자 접속."""
+    return DbInfo(
         host=postgres_container.get_container_host_ip(),
         port=int(postgres_container.get_exposed_port(5432)),
-        dbname=DB_NAME,
-        user=DB_USER,
-        password=DB_PASSWORD,
+        dbname=ADMIN_DB_NAME,
+        user=ADMIN_USER,
+        password=ADMIN_PASSWORD,
     )
-    apply_flyway(info.conninfo)
-    return info
 
 
 @pytest.fixture(scope="session")
@@ -210,10 +160,8 @@ def create_worker_db(postgres: DbInfo) -> Callable[[str], DbInfo]:
 @pytest.fixture(scope="session")
 def worker_db(create_worker_db, tmp_path_factory) -> DbInfo:
     """AI Worker 전용 DB. 스키마는 이 레포의 Alembic이 만든다."""
-    info = create_worker_db("ai_interview_worker_test")
-    code, output = run_alembic(
-        tmp_path_factory.mktemp("alembic"), info.env("WORKER_"), "upgrade", "head"
-    )
+    info = create_worker_db(WORKER_DB_NAME)
+    code, output = run_alembic(tmp_path_factory.mktemp("alembic"), info.env(), "upgrade", "head")
     assert code == 0, output
     return info
 
@@ -236,20 +184,9 @@ async def kafka_bootstrap() -> AsyncIterator[str]:
 
 
 @pytest_asyncio.fixture(scope="session", loop_scope="session")
-async def pool(postgres: DbInfo) -> AsyncIterator[AsyncConnectionPool]:
-    """면접 DB 풀. 앱과 같은 `create_pool`(configure에서 pgvector 등록)로 만든다."""
-    pool = create_pool(postgres.settings())
-    await pool.open(wait=True, timeout=10)
-    try:
-        yield pool
-    finally:
-        await pool.close()
-
-
-@pytest_asyncio.fixture(scope="session", loop_scope="session")
-async def worker_pool(postgres: DbInfo, worker_db: DbInfo) -> AsyncIterator[AsyncConnectionPool]:
-    """Worker DB 풀. 앱처럼 설정 하나(`DB_*` + `WORKER_DB_*`)에서 만든다."""
-    pool = create_pool(postgres.settings(**worker_db.as_worker_db()).for_worker_db())
+async def worker_pool(worker_db: DbInfo) -> AsyncIterator[AsyncConnectionPool]:
+    """Worker DB 풀. 앱과 같은 `create_pool`(configure에서 pgvector 등록)로 만든다."""
+    pool = create_pool(worker_db.settings())
     await pool.open(wait=True, timeout=10)
     try:
         yield pool

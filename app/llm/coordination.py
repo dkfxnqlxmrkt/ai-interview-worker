@@ -1,7 +1,7 @@
 """LLM 우선순위 게이트의 조율 계층 (AIS-64).
 
 `PriorityLLMAdapter`(app/llm/priority.py)는 "언제 부르고 언제 선점할지"를 정하고, 그 판단에 필요한
-공유 상태(실행 자리, 다른 프로세스의 꼬리질문, 세션 진행)는 `GateCoordinator`를 통해 얻는다.
+공유 상태(실행 자리, 다른 프로세스의 꼬리질문)는 `GateCoordinator`를 통해 얻는다.
 질문·채점 코드는 이 계층을 모른다.
 
 - `LocalCoordinator`: 프로세스 하나 안에서만 조율한다(`LLM_PROVIDER=fake`, 단위 테스트).
@@ -11,20 +11,12 @@
 import asyncio
 import time
 from collections.abc import Awaitable, Callable
-from enum import StrEnum
 from typing import Any, Protocol
 
 Clock = Callable[[], float]
 Sleep = Callable[[float], Awaitable[Any]]
 Release = Callable[[], None]
 TokenCallback = Callable[[str], None]
-
-
-class SessionWaitResult(StrEnum):
-    SERVED = "SERVED"  # 답변한 문항 다음 질문(nextStep > answered_step)의 응답이 끝났다
-    FINISHED = "FINISHED"  # 면접 종료(interview.completed 또는 DB 세션 상태)가 확인됐다
-    TIMEOUT = "TIMEOUT"  # 상한까지 둘 다 없었다
-    DISABLED = "DISABLED"  # 상한이 0(fake provider 등) — 기다리지 않는다
 
 
 class GateCoordinator(Protocol):
@@ -48,12 +40,6 @@ class GateCoordinator(Protocol):
         ...
 
     def interactive_finished(self, token: str) -> None: ...
-
-    async def session_released(
-        self, session_id: int, answered_step: int
-    ) -> SessionWaitResult | None:
-        """공유 저장소 기준으로 세션 대기가 풀렸으면 SERVED·FINISHED, 아니거나 모르면 None."""
-        ...
 
     async def aclose(self) -> None: ...
 
@@ -107,11 +93,6 @@ class LocalCoordinator:
         return ""
 
     def interactive_finished(self, token: str) -> None:
-        return None
-
-    async def session_released(
-        self, session_id: int, answered_step: int
-    ) -> SessionWaitResult | None:
         return None
 
     async def aclose(self) -> None:

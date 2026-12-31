@@ -1,8 +1,8 @@
 """Consumer 실행 루프: 파티션 pause/resume, 수동 오프셋 커밋, 리밸런스, 재연결.
 
 ## poll 간격(`max.poll.interval.ms`) 대책
-리포트 처리는 레이스 가드 대기·문항 직접 채점·리포트 LLM에 재시도(1+2+4초 + 매 시도 LLM)까지
-더하면 수 분 이상 걸릴 수 있다. 처리 중 poll을 멈추면 그룹에서 빠지므로:
+실행 자리·꼬리질문 대기와 LLM 호출에 재시도(1+2+4초 + 매 시도 LLM)까지 더하면 한 건에 수 분이
+걸릴 수 있다. 처리 중 poll을 멈추면 그룹에서 빠지므로:
 1. `getmany`로 받은 파티션 묶음마다 그 파티션을 `pause`하고 처리 태스크를 띄운다.
 2. 메인 루프는 처리와 상관없이 `getmany(timeout_ms=poll_timeout_ms)`를 계속 부른다.
    aiokafka는 `getmany` 호출 사이 간격(fetcher idle time)으로 poll 간격을 판단하므로
@@ -17,8 +17,7 @@
 
 ## 리밸런스 (eager)
 - 할당 해제된 파티션의 처리 태스크는 즉시 취소하고 결과를 커밋하지 않는다.
-  새 소유자가 같은 메시지를 다시 받으며, 멱등성(processed_events)·REPUBLISH 경로가 처리한다.
-  (DB 트랜잭션은 취소 시 롤백, 커밋 후 발행 전 취소면 재전달 때 발행만 다시 한다)
+  새 소유자가 같은 메시지를 다시 받아 처음부터 계산한다. 결과가 두 번 나가도 Core API가 거른다.
 - 태스크는 커밋 전에 자기가 아직 그 파티션의 소유자인지 확인한다.
 
 ## 재연결
@@ -225,7 +224,7 @@ class PartitionedConsumerLoop:
             )
             return False
         except KafkaError as exc:
-            # 처리는 끝났다. 다음 커밋이 이 오프셋을 덮고, 못 덮으면 재전달돼 멱등성으로 건너뛴다.
+            # 처리는 끝났다. 다음 커밋이 이 오프셋을 덮고, 못 덮으면 재전달돼 다시 계산한다.
             logger.warning(
                 "offset commit failed",
                 extra={

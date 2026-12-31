@@ -1,7 +1,7 @@
 """Kafka 레코드·헤더 구성 (contracts.md 2장 헤더·직렬화). I/O가 없어 단위 테스트로 검증한다.
 
 - 헤더 이름·값은 UTF-8 bytes. 타입 헤더(`__TypeId__`)는 넣지 않는다.
-- 발행: 키 `userId`, 헤더 `X-Trace-Id`·`X-Event-Id`(본문 eventId)·`X-Retry-Count: 0`.
+- 발행: 키 `sessionId`, 헤더 `X-Trace-Id`·`X-Event-Id`(본문 eventId)·`X-Retry-Count: 0`.
 - DLQ: `<원본 토픽>.dlq`의 **같은 파티션**에 같은 키·원본 값 그대로, 헤더는 원본 복사 후
   `X-Retry-Count`만 최종 재시도 횟수로 바꾼다.
 """
@@ -19,9 +19,7 @@ from app.consumers.events import (
     HEADER_EVENT_ID,
     HEADER_RETRY_COUNT,
     HEADER_TRACE_ID,
-    TOPIC_REPORT_GENERATED,
     EventEnvelope,
-    ReportGeneratedPayload,
     dump_envelope,
 )
 
@@ -104,13 +102,6 @@ def build_publish_record[P: BaseModel](
         key=key.encode("utf-8"),
         headers=publish_headers(envelope.trace_id, envelope.event_id),
     )
-
-
-def build_report_generated_record(
-    envelope: EventEnvelope[ReportGeneratedPayload],
-) -> OutgoingRecord:
-    """report.generated: 키는 userId."""
-    return build_publish_record(TOPIC_REPORT_GENERATED, envelope, str(envelope.payload.user_id))
 
 
 def peek_ids(raw: bytes | None) -> tuple[str | None, int | None]:

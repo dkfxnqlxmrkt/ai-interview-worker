@@ -1,4 +1,4 @@
-"""scoring.requested·report.requested 처리: 결과 발행 재시도, 실패 처리, 옛 처리와 같은 계산.
+"""scoring.requested·report.requested 처리: 결과 발행 재시도, 실패 처리, 선점.
 
 실제 Kafka·Worker DB로 하는 확인은 `tests/integration/test_request_flow_kafka.py`에 있다.
 """
@@ -6,6 +6,7 @@
 import asyncio
 import json
 import uuid
+from functools import partial
 
 import pytest
 from aiokafka.errors import KafkaConnectionError
@@ -16,16 +17,14 @@ from app.consumers.handlers import ReportRequestedHandler, ScoringRequestedHandl
 from app.consumers.processor import Disposition, MessageProcessor
 from app.consumers.producer import EventPublisher
 from app.consumers.retry import RetryPolicy
-from app.db.interview_repository import QaLogForScoring, QaLogRow
 from app.llm.base import LLMTimeoutError
 from app.llm.fake import FakeLLMAdapter
 from app.llm.priority import PriorityLLMAdapter
-from app.llm.prompts import build_evaluation_messages, build_report_messages
-from app.scoring.policy import build_evaluation_request, build_report_request
 from app.scoring.request_service import RequestService
 from tests.contracts import assert_contract, example
 from tests.fakes import FakeRepository, make_item
 from tests.unit.test_consumers_flow import FakeProducer, Record, RecordingSleep
+from tests.unit.test_llm_priority import FOLLOW_UP
 
 SCORING_FINISHED = "events/scoring.finished.schema.json"
 REPORT_FINISHED = "events/report.finished.schema.json"
@@ -228,98 +227,56 @@ async def test_scores_without_ideal_answer(knowledge_id):
     assert json.loads(producer.sent[0]["value"])["payload"]["status"] == "COMPLETED"
 
 
-async def test_scoring_uses_gate_without_session_wait_or_delay():
-    """우선순위 게이트는 거치되 세션 대기와 고정 delay는 쓰지 않는다."""
-
-    class Gate(PriorityLLMAdapter):
-        async def wait_for_next_question(self, session_id, answered_step):
-            raise AssertionError("세션 대기를 쓰면 안 된다")
-
-    gate = Gate(
+async def test_scoring_uses_gate_without_delay():
+    """우선순위 게이트는 거치되 리포트용 고정 delay는 쓰지 않는다."""
+    gate = PriorityLLMAdapter(
         FakeLLMAdapter(),
         background_concurrency=1,
         background_delay_seconds=60,
         background_quiet_seconds=0,
     )
-    service = RequestService(FakeRepository([]), gate, session_gate=gate)
-    handler = ScoringRequestedHandler(service)
+    handler = ScoringRequestedHandler(RequestService(FakeRepository([]), gate))
     async with asyncio.timeout(1):
         await handler.handle(handler.parse(record("scoring.requested").value))
 
 
-def _qa_row(step: int, answer: str, intents: list, emotions: list) -> QaLogRow:
-    return QaLogRow(
-        idx=step,
-        session_idx=1,
-        step=step,
-        question_type="MAIN",
-        question_text=f"질문 {step}",
-        answer_text=answer,
-        analysis_status="COMPLETED",
-        score=70,
-        ai_feedback=f"피드백 {step}",
-        answer_intents=intents,
-        answer_emotions=emotions,
-    )
+@pytest.mark.parametrize("topic", ["scoring.requested", "report.requested"])
+async def test_preempted_call_completes_without_retry(topic):
+    """꼬리질문에 선점된 채점·리포트는 재시도·DLQ 없이 다시 실행돼 결과를 한 번 보낸다."""
+    running = asyncio.Event()
 
+    class SlowFirstCall(FakeLLMAdapter):
+        calls = 0
 
-async def test_scoring_prompt_matches_old_flow():
-    body = example("events", "scoring.requested")
-    body["payload"]["answerText"] = "긴 답변입니다. " * 700
-    payload = body["payload"]
-    llm = FakeLLMAdapter()
-    await make("scoring.requested", FakeProducer([]), llm=llm).process(
-        record("scoring.requested", body)
-    )
-    old = build_evaluation_request(
-        QaLogForScoring(
-            idx=1,
-            session_idx=1,
-            step=1,
-            question_type="MAIN",
-            question_text=payload["questionText"],
-            answer_text=payload["answerText"],
-            analysis_status="ANALYZING",
-            occupation=payload["occupation"],
-            experience=payload["experience"],
-        ),
-        make_item(381),
-    )
-    [new] = llm.evaluation_requests
-    assert build_evaluation_messages(new) == build_evaluation_messages(old)
+        async def _slow(self, call):
+            self.calls += 1
+            if self.calls == 1:
+                running.set()
+                await asyncio.Event().wait()
+            return await call()
 
+        async def evaluate_answer(self, request):
+            return await self._slow(partial(super().evaluate_answer, request))
 
-@pytest.mark.parametrize("tagged", [True, False], ids=["tags", "no-tags"])
-async def test_report_prompt_matches_old_flow(tagged):
-    intents = [{"text": "t", "expression": "", "category": "technology"}] if tagged else []
-    emotions = [{"text": "t", "expression": "", "category": "neutral"}] if tagged else []
-    rows = [_qa_row(1, "긴 답변. " * 1000, intents, emotions), _qa_row(2, "", [], [])]
-    body = example("events", "report.requested")
-    body["payload"] |= {
-        "occupation": "ICT",
-        "experience": "NEW",
-        "items": [
-            {
-                "step": row.step,
-                "questionType": row.question_type,
-                "questionText": row.question_text,
-                "answerText": row.answer_text,
-                "score": row.score,
-                "feedback": row.ai_feedback,
-            }
-            for row in rows
-        ],
-        # 분류가 빠지거나 0만 있는 집계도 옛 집계(모든 분류)와 같은 프롬프트가 된다
-        "intentCounts": {"technology": 1} if tagged else {"etc": 0},
-        "emotionCounts": {"neutral": 1} if tagged else {},
-    }
-    llm = FakeLLMAdapter()
-    await make("report.requested", FakeProducer([]), llm=llm).process(
-        record("report.requested", body)
+        async def generate_report(self, request):
+            return await self._slow(partial(super().generate_report, request))
+
+    llm = SlowFirstCall()
+    gate = PriorityLLMAdapter(
+        llm, background_concurrency=1, background_delay_seconds=0, background_quiet_seconds=0
     )
-    [new] = llm.report_requests
-    old = build_report_request("ICT", "NEW", rows)
-    assert build_report_messages(new) == build_report_messages(old)
+    sleep = RecordingSleep()
+    producer = FakeProducer([])
+    processor = make(topic, producer, llm=gate, sleep=sleep, budget_seconds=480)
+    task = asyncio.create_task(processor.process(record(topic)))
+    await running.wait()
+    await gate.generate_follow_up(FOLLOW_UP)
+    async with asyncio.timeout(1):
+        assert await task is Disposition.COMMIT
+    assert llm.calls == 2
+    assert sleep.delays == []
+    [sent] = producer.sent
+    assert json.loads(sent["value"])["payload"]["status"] == "COMPLETED"
 
 
 @TOPICS

@@ -1,36 +1,25 @@
 """Consumer 처리 흐름: 핸들러·MessageProcessor·PartitionedConsumerLoop·KafkaRuntime.
 
-aiokafka Consumer·Producer와 서비스는 가짜 객체로 바꾸고, 호출 순서를 `events` 목록에 남겨
-"DB 커밋(서비스) → 발행 → 오프셋 커밋" 순서와 실패 시 커밋하지 않는 것을 확인한다.
+aiokafka Consumer·Producer와 LLM은 가짜 객체로 바꾸고, 호출 순서를 `events` 목록에 남겨
+"처리 → 결과 발행 → 오프셋 커밋" 순서와 실패 시 커밋하지 않는 것을 확인한다.
 """
 
 import asyncio
 import json
 import uuid
 from dataclasses import dataclass, field
-from datetime import datetime
 
 import pytest
 from aiokafka import TopicPartition
 from aiokafka.errors import CommitFailedError, KafkaConnectionError
 
 from app.consumers.events import (
-    KST,
-    EventEnvelope,
     EventType,
-    InterviewCompletedPayload,
     InvalidEventError,
-    ReportGeneratedPayload,
-    ReportStatus,
-    build_report_generated,
-    dump_envelope,
+    ReportRequestedPayload,
     parse_envelope,
 )
-from app.consumers.handlers import (
-    AnswerSubmittedHandler,
-    DeadLetterReason,
-    InterviewCompletedHandler,
-)
+from app.consumers.handlers import DeadLetterReason, ReportRequestedHandler
 from app.consumers.processor import Disposition, MessageProcessor
 from app.consumers.producer import EventPublisher
 from app.consumers.retry import RetryPolicy
@@ -41,10 +30,9 @@ from app.core.trace import get_trace_id
 from app.llm.base import LLMTimeoutError
 from app.llm.fake import FakeLLMAdapter
 from app.scoring.request_service import RequestService
-from app.scoring.results import AnswerScoringResult, Outcome, ReportProcessingResult
 from tests.fakes import FakeRepository
 
-TOPIC = "interview.completed"
+TOPIC = "report.requested"
 TP = TopicPartition(TOPIC, 1)
 
 
@@ -94,63 +82,33 @@ class FakeProducer:
         self.events.append(("send", topic))
 
 
-class FakeReportService:
-    def __init__(self, events: list, *, errors=(), outcome=Outcome.PROCESSED, dead=True) -> None:
+class FakeReportHandler(ReportRequestedHandler):
+    """결과 레코드는 실제 핸들러가 만든다. 시도·훅 호출을 기록하고 정해 둔 예외를 던진다."""
+
+    def __init__(self, events: list, *, errors=(), hook_errors=()) -> None:
+        super().__init__(RequestService(FakeRepository([]), FakeLLMAdapter()))
         self.events = events
         self.errors = list(errors)
-        self.outcome = outcome
-        self.dead = dead
+        self.hook_errors = list(hook_errors)
         self.calls = 0
         self.dead_calls = 0
         self.trace_ids: list[str | None] = []
 
-    async def process(self, event_id, payload):
+    async def handle(self, envelope):
         self.calls += 1
         self.trace_ids.append(get_trace_id())
         if self.errors:
-            self.events.append(("process_failed", self.calls))
+            self.events.append(("handle_failed", self.calls))
             raise self.errors.pop(0)
-        self.events.append(("db_commit", self.calls))
-        publication = None
-        if self.outcome in (Outcome.PROCESSED, Outcome.REPUBLISH):
-            publication = ReportGeneratedPayload(
-                session_id=payload.session_id,
-                user_id=payload.user_id,
-                report_id=5,
-                total_score=81.25,
-                status=ReportStatus.COMPLETED,
-            )
-        return ReportProcessingResult(self.outcome, payload.session_id, publication)
+        self.events.append(("handled", self.calls))
+        return await super().handle(envelope)
 
-    async def on_dead_letter(self, payload):
+    async def on_dead_letter(self, envelope, reason):
         self.dead_calls += 1
-        self.events.append(("dead_hook", payload.session_id))
-        if not self.dead:
-            return None
-        return ReportGeneratedPayload(
-            session_id=payload.session_id,
-            user_id=payload.user_id,
-            report_id=None,
-            total_score=None,
-            status=ReportStatus.FAILED,
-        )
-
-
-class FakeAnswerService:
-    def __init__(self, *, errors=()) -> None:
-        self.calls = 0
-        self.errors = list(errors)
-        self.dead: list = []
-
-    async def process(self, event_id, payload):
-        self.calls += 1
-        if self.errors:
-            raise self.errors.pop(0)
-        return AnswerScoringResult(Outcome.PROCESSED, payload.qa_log_id)
-
-    async def on_dead_letter(self, payload):
-        self.dead.append(payload.qa_log_id)
-        return True
+        self.events.append(("dead_hook", envelope.payload.session_id))
+        if self.hook_errors:
+            raise self.hook_errors.pop(0)
+        return await super().on_dead_letter(envelope, reason)
 
 
 class FakeConsumer:
@@ -220,43 +178,36 @@ class RecordingSleep:
         await asyncio.sleep(0)
 
 
-def completed_value(event_id: uuid.UUID | None = None, trace_id: str = "trace-body") -> bytes:
-    envelope = EventEnvelope[InterviewCompletedPayload](
-        event_id=event_id or uuid.uuid4(),
-        trace_id=trace_id,
-        event_type=EventType.INTERVIEW_COMPLETED,
-        occurred_at=datetime(2026, 12, 3, 11, 40, tzinfo=KST),
-        payload=InterviewCompletedPayload(
-            session_id=1024, user_id=77, occupation="ICT", experience="NEW", total_questions=3
-        ),
-    )
-    return dump_envelope(envelope)
-
-
-def answer_value() -> bytes:
+def report_value(event_id: uuid.UUID | None = None, trace_id: str = "trace-body") -> bytes:
     return json.dumps(
         {
-            "eventId": str(uuid.uuid4()),
-            "traceId": "trace-a",
-            "eventType": "ANSWER_SUBMITTED",
+            "eventId": str(event_id or uuid.uuid4()),
+            "traceId": trace_id,
+            "eventType": "REPORT_REQUESTED",
             "occurredAt": "2026-12-03T11:40:08.123+09:00",
             "payload": {
                 "sessionId": 1024,
-                "userId": 77,
-                "qaLogId": 5,
-                "step": 1,
                 "occupation": "ICT",
                 "experience": "NEW",
-                "questionText": "q",
-                "answerText": "a",
+                "items": [
+                    {
+                        "step": 1,
+                        "questionType": "MAIN",
+                        "questionText": "q",
+                        "answerText": "a",
+                        "score": 80,
+                        "feedback": "f",
+                    }
+                ],
+                "intentCounts": {},
+                "emotionCounts": {},
             },
         }
     ).encode()
 
 
-def report_processor(service, producer, sleep=no_sleep, policy=None, **kwargs) -> MessageProcessor:
+def report_processor(handler, producer, sleep=no_sleep, policy=None, **kwargs) -> MessageProcessor:
     publisher = EventPublisher(producer, send_timeout_seconds=1)
-    handler = InterviewCompletedHandler(service, publisher)
     return MessageProcessor(handler, publisher, policy or RetryPolicy(), sleep=sleep, **kwargs)
 
 
@@ -276,7 +227,7 @@ class FakeClock:
         await asyncio.sleep(0)
 
 
-class SlowFailingReportService(FakeReportService):
+class SlowFailingHandler(FakeReportHandler):
     """시도마다 시계를 attempt_seconds만큼 돌리고 실패한다."""
 
     def __init__(self, events: list, clock: FakeClock, attempt_seconds: float) -> None:
@@ -284,14 +235,14 @@ class SlowFailingReportService(FakeReportService):
         self.clock = clock
         self.attempt_seconds = attempt_seconds
 
-    async def process(self, event_id, payload):
+    async def handle(self, envelope):
         self.calls += 1
         self.clock.now += self.attempt_seconds
-        self.events.append(("process_failed", self.calls))
+        self.events.append(("handle_failed", self.calls))
         raise LLMTimeoutError("slow")
 
 
-class HangingReportService(FakeReportService):
+class HangingHandler(FakeReportHandler):
     """취소될 때까지 기다린다. 취소되면 기록을 남긴다."""
 
     def __init__(self, events: list) -> None:
@@ -299,7 +250,7 @@ class HangingReportService(FakeReportService):
         self.cancelled = 0
         self.entered = asyncio.Event()
 
-    async def process(self, event_id, payload):
+    async def handle(self, envelope):
         self.calls += 1
         self.entered.set()
         try:
@@ -312,118 +263,48 @@ class HangingReportService(FakeReportService):
 # --- 핸들러 --------------------------------------------------------------------
 
 
-async def test_report_handler_publishes_after_service_commit():
+async def test_handler_returns_result_without_publishing():
     events: list = []
-    producer = FakeProducer(events)
-    service = FakeReportService(events)
+    handler = FakeReportHandler(events)
     event_id = uuid.uuid4()
-    handler = InterviewCompletedHandler(service, EventPublisher(producer))
 
-    await handler.handle(handler.parse(completed_value(event_id)))
+    result = await handler.handle(handler.parse(report_value(event_id)))
 
-    assert events == [("db_commit", 1), ("send", "report.generated")]
-    sent = producer.sent[0]
-    assert sent["key"] == b"77"
-    expected_id = build_report_generated(
-        source_event_id=event_id,
-        trace_id="trace-body",
-        payload=ReportGeneratedPayload(
-            session_id=1024, user_id=77, report_id=5, total_score=81.25, status="COMPLETED"
-        ),
-    ).event_id
-    assert dict(sent["headers"]) == {
+    assert events == [("handled", 1)]  # 발행은 MessageProcessor가 한다
+    assert result.topic == "report.finished"
+    assert result.key == b"1024"
+    body = json.loads(result.value)
+    assert dict(result.headers) == {
         "X-Trace-Id": b"trace-body",
-        "X-Event-Id": str(expected_id).encode(),
+        "X-Event-Id": body["eventId"].encode(),
         "X-Retry-Count": b"0",
     }
-    body = json.loads(sent["value"])
+    assert body["payload"]["requestId"] == str(event_id)
     assert body["payload"]["status"] == "COMPLETED"
-    assert body["payload"]["reportId"] == 5
 
 
-@pytest.mark.parametrize("outcome", [Outcome.DUPLICATE, Outcome.SKIPPED])
-async def test_report_handler_does_not_publish_without_publication(outcome):
-    events: list = []
-    producer = FakeProducer(events)
-    handler = InterviewCompletedHandler(
-        FakeReportService(events, outcome=outcome), EventPublisher(producer)
-    )
-    await handler.handle(handler.parse(completed_value()))
-    assert producer.sent == []
-
-
-async def test_report_handler_dead_letter_publishes_failed():
-    events: list = []
-    producer = FakeProducer(events)
-    handler = InterviewCompletedHandler(FakeReportService(events), EventPublisher(producer))
-    await handler.on_dead_letter(
-        handler.parse(completed_value()), DeadLetterReason.RETRIES_EXHAUSTED
-    )
-    body = json.loads(producer.sent[0]["value"])
-    assert body["payload"] == {
+@pytest.mark.parametrize(
+    "reason", [DeadLetterReason.RETRIES_EXHAUSTED, DeadLetterReason.BUDGET_EXCEEDED]
+)
+async def test_handler_dead_letter_returns_failed_result(reason):
+    handler = FakeReportHandler([])
+    result = await handler.on_dead_letter(handler.parse(report_value()), reason)
+    payload = json.loads(result.value)["payload"]
+    assert payload.pop("requestId")
+    assert payload == {
         "sessionId": 1024,
-        "userId": 77,
-        "reportId": None,
-        "totalScore": None,
         "status": "FAILED",
+        "categoryScores": None,
+        "overallFeedback": None,
+        "strengths": None,
+        "weaknesses": None,
     }
 
 
-async def test_report_handler_dead_letter_skips_publish_when_already_completed():
-    events: list = []
-    producer = FakeProducer(events)
-    handler = InterviewCompletedHandler(
-        FakeReportService(events, dead=False), EventPublisher(producer)
-    )
-    await handler.on_dead_letter(
-        handler.parse(completed_value()), DeadLetterReason.RETRIES_EXHAUSTED
-    )
-    assert producer.sent == []
-
-
-async def test_report_handler_dead_letter_publishes_completed_from_service():
-    """서비스가 COMPLETED 발행 정보를 돌려주면(커밋 후 발행만 실패) 그대로 발행한다.
-    eventId는 정상 경로와 같은 (원본 eventId, COMPLETED) 기반이다."""
-    events: list = []
-    producer = FakeProducer(events)
-    service = FakeReportService(events)
-    completed = ReportGeneratedPayload(
-        session_id=1024, user_id=77, report_id=5, total_score=81.25, status="COMPLETED"
-    )
-
-    async def on_dead_letter(payload):
-        return completed
-
-    service.on_dead_letter = on_dead_letter
-    handler = InterviewCompletedHandler(service, EventPublisher(producer))
-    event_id = uuid.uuid4()
-    await handler.on_dead_letter(
-        handler.parse(completed_value(event_id)), DeadLetterReason.RETRIES_EXHAUSTED
-    )
-    body = json.loads(producer.sent[0]["value"])
-    assert body["payload"]["status"] == "COMPLETED"
-    expected = build_report_generated(
-        source_event_id=event_id, trace_id="trace-body", payload=completed
-    ).event_id
-    assert body["eventId"] == str(expected)
-
-
-async def test_answer_handler_calls_service_and_dead_letter_hook():
-    service = FakeAnswerService()
-    handler = AnswerSubmittedHandler(service)
-    envelope = handler.parse(answer_value())
-    await handler.handle(envelope)
-    await handler.on_dead_letter(envelope, DeadLetterReason.RETRIES_EXHAUSTED)
-    await handler.on_dead_letter(envelope, DeadLetterReason.BUDGET_EXCEEDED)
-    assert service.calls == 1
-    assert service.dead == [5, 5]
-
-
-async def test_answer_handler_skips_dead_letter_hook_for_invalid_event():
-    service = FakeAnswerService()
-    handler = AnswerSubmittedHandler(service)
-    await handler.on_dead_letter(handler.parse(answer_value()), DeadLetterReason.INVALID_EVENT)
-    assert service.dead == []
+async def test_handler_dead_letter_has_no_result_for_invalid_event():
+    handler = FakeReportHandler([])
+    envelope = handler.parse(report_value())
+    assert await handler.on_dead_letter(envelope, DeadLetterReason.INVALID_EVENT) is None
 
 
 # --- MessageProcessor -------------------------------------------------------------
@@ -431,71 +312,71 @@ async def test_answer_handler_skips_dead_letter_hook_for_invalid_event():
 
 async def test_processor_success_binds_header_trace_id_and_restores():
     events: list = []
-    service = FakeReportService(events)
-    processor = report_processor(service, FakeProducer(events))
+    handler = FakeReportHandler(events)
+    processor = report_processor(handler, FakeProducer(events))
     before = get_trace_id()
 
-    assert await processor.process(Record(completed_value())) is Disposition.COMMIT
+    assert await processor.process(Record(report_value())) is Disposition.COMMIT
 
-    assert service.trace_ids == ["trace-h"]
+    assert handler.trace_ids == ["trace-h"]
     assert get_trace_id() == before
 
 
 async def test_processor_uses_body_trace_id_without_header():
     events: list = []
-    service = FakeReportService(events)
-    processor = report_processor(service, FakeProducer(events))
-    await processor.process(Record(completed_value(trace_id="body-trace"), headers=[]))
-    assert service.trace_ids == ["body-trace"]
+    handler = FakeReportHandler(events)
+    processor = report_processor(handler, FakeProducer(events))
+    await processor.process(Record(report_value(trace_id="body-trace"), headers=[]))
+    assert handler.trace_ids == ["body-trace"]
 
 
 @pytest.mark.parametrize("header", [b"trace.h", b"a" * 65, b"  "], ids=["점", "65자", "공백"])
 async def test_processor_uses_body_trace_id_when_header_trace_id_invalid(header):
     events: list = []
-    service = FakeReportService(events)
-    processor = report_processor(service, FakeProducer(events))
-    record = Record(completed_value(trace_id="body-trace"), headers=[("X-Trace-Id", header)])
+    handler = FakeReportHandler(events)
+    processor = report_processor(handler, FakeProducer(events))
+    record = Record(report_value(trace_id="body-trace"), headers=[("X-Trace-Id", header)])
     await processor.process(record)
-    assert service.trace_ids == ["body-trace"]
+    assert handler.trace_ids == ["body-trace"]
 
 
 async def test_processor_retries_with_backoff_then_succeeds():
     events: list = []
     sleep = RecordingSleep()
-    service = FakeReportService(events, errors=[LLMTimeoutError("t"), RuntimeError("db")])
+    handler = FakeReportHandler(events, errors=[LLMTimeoutError("t"), RuntimeError("db")])
     producer = FakeProducer(events)
-    processor = report_processor(service, producer, sleep=sleep)
+    processor = report_processor(handler, producer, sleep=sleep)
 
-    assert await processor.process(Record(completed_value())) is Disposition.COMMIT
+    assert await processor.process(Record(report_value())) is Disposition.COMMIT
 
     assert sleep.delays == [1.0, 2.0]
-    assert service.calls == 3
-    assert [e for e in events if e[0] == "send"] == [("send", "report.generated")]
+    assert handler.calls == 3
+    assert [e for e in events if e[0] == "send"] == [("send", "report.finished")]
 
 
 async def test_processor_retries_exhausted_sends_dlq_same_partition_then_hook():
     events: list = []
     sleep = RecordingSleep()
-    service = FakeReportService(events, errors=[LLMTimeoutError("t")] * 4)
+    handler = FakeReportHandler(events, errors=[LLMTimeoutError("t")] * 4)
     producer = FakeProducer(events)
-    processor = report_processor(service, producer, sleep=sleep)
-    record = Record(completed_value(), offset=41)
+    processor = report_processor(handler, producer, sleep=sleep)
+    record = Record(report_value(), offset=41)
 
     assert await processor.process(record) is Disposition.COMMIT
 
-    assert service.calls == 4  # 첫 시도 + 재시도 3회
+    assert handler.calls == 4  # 첫 시도 + 재시도 3회
     assert sleep.delays == [1.0, 2.0, 4.0]
     dlq = producer.sent[0]
-    assert dlq["topic"] == "interview.completed.dlq"
+    assert dlq["topic"] == "report.requested.dlq"
     assert dlq["partition"] == 1
     assert dlq["key"] == b"1024"
     assert dlq["value"] == record.value
     assert dlq["headers"] == [("X-Trace-Id", b"trace-h"), ("X-Retry-Count", b"3")]
-    # DLQ 적재 → 훅(세션 FAILED) → FAILED 발행 순서
+    # DLQ 적재 → 훅 → FAILED 결과 발행 순서
     assert events[-3:] == [
-        ("send", "interview.completed.dlq"),
+        ("send", "report.requested.dlq"),
         ("dead_hook", 1024),
-        ("send", "report.generated"),
+        ("send", "report.finished"),
     ]
     failed = json.loads(producer.sent[1]["value"])
     assert failed["payload"]["status"] == "FAILED"
@@ -504,21 +385,21 @@ async def test_processor_retries_exhausted_sends_dlq_same_partition_then_hook():
 async def test_processor_invalid_json_goes_to_dlq_without_retry(caplog):
     events: list = []
     sleep = RecordingSleep()
-    service = FakeReportService(events)
+    handler = FakeReportHandler(events)
     producer = FakeProducer(events)
-    processor = report_processor(service, producer, sleep=sleep)
+    processor = report_processor(handler, producer, sleep=sleep)
 
     with caplog.at_level("ERROR", logger="app.consumers.processor"):
         assert await processor.process(Record(b"{not json")) is Disposition.COMMIT
 
-    assert service.calls == 0
-    assert service.dead_calls == 0  # 파싱 불가 → 훅 없음
+    assert handler.calls == 0
+    assert handler.dead_calls == 0  # 파싱 불가 → 훅 없음
     assert sleep.delays == []
     assert producer.sent[0]["headers"][-1] == ("X-Retry-Count", b"0")
     assert producer.sent[0]["value"] == b"{not json"
     dlq_logs = [r for r in caplog.records if getattr(r, "dlqTopic", None)]
     assert len(dlq_logs) == 1
-    assert dlq_logs[0].dlqTopic == "interview.completed.dlq"
+    assert dlq_logs[0].dlqTopic == "report.requested.dlq"
     assert dlq_logs[0].errorType == "InvalidEventError"
     assert dlq_logs[0].levelname == "ERROR"
 
@@ -530,129 +411,93 @@ async def test_processor_invalid_body_trace_id_goes_to_dlq_without_retry(trace_i
     """본문 traceId가 `^[A-Za-z0-9-]{1,64}$`를 어기면 계약 위반 → 재시도 없이 DLQ (4-2 1-1)."""
     events: list = []
     sleep = RecordingSleep()
-    service = FakeReportService(events)
+    handler = FakeReportHandler(events)
     producer = FakeProducer(events)
-    processor = report_processor(service, producer, sleep=sleep)
-    value = json.loads(completed_value())
+    processor = report_processor(handler, producer, sleep=sleep)
+    value = json.loads(report_value())
     value["traceId"] = trace_id
     raw = json.dumps(value).encode()
 
     assert await processor.process(Record(raw)) is Disposition.COMMIT
 
-    assert service.calls == 0
+    assert handler.calls == 0
     assert sleep.delays == []
-    assert producer.sent[0]["topic"] == "interview.completed.dlq"
+    assert producer.sent[0]["topic"] == "report.requested.dlq"
     assert producer.sent[0]["headers"][-1] == ("X-Retry-Count", b"0")
 
 
 def test_body_trace_id_accepts_64_chars():
-    value = json.loads(completed_value())
+    value = json.loads(report_value())
     value["traceId"] = "A-9" + "a" * 61
-    envelope = parse_envelope(
-        json.dumps(value), InterviewCompletedPayload, EventType.INTERVIEW_COMPLETED
-    )
+    envelope = parse_envelope(json.dumps(value), ReportRequestedPayload, EventType.REPORT_REQUESTED)
     assert envelope.trace_id == value["traceId"]
 
 
-async def test_processor_contract_violation_from_service_skips_retry():
+async def test_processor_contract_violation_from_handler_skips_retry():
     events: list = []
     sleep = RecordingSleep()
-    service = FakeReportService(events, errors=[InvalidEventError("no session")])
+    handler = FakeReportHandler(events, errors=[InvalidEventError("x")])
     producer = FakeProducer(events)
-    processor = report_processor(service, producer, sleep=sleep)
+    processor = report_processor(handler, producer, sleep=sleep)
 
-    assert await processor.process(Record(completed_value())) is Disposition.COMMIT
+    assert await processor.process(Record(report_value())) is Disposition.COMMIT
 
-    assert service.calls == 1
+    assert handler.calls == 1
     assert sleep.delays == []
     assert producer.sent[0]["headers"][-1] == ("X-Retry-Count", b"0")
-    assert service.dead_calls == 1
+    assert handler.dead_calls == 1
 
 
-async def test_processor_publish_failure_is_retried_not_committed_early():
-    """발행 실패 → 재시도. 서비스는 다시 호출된다(REPUBLISH 경로)."""
+async def test_processor_publish_failure_retries_publish_only():
+    """발행 실패 → 결과를 들고 발행만 재시도한다. 핸들러를 다시 부르지 않는다."""
     events: list = []
-    service = FakeReportService(events)
+    handler = FakeReportHandler(events)
     producer = FakeProducer(events, fail_times=1)
-    processor = report_processor(service, producer)
+    processor = report_processor(handler, producer)
 
-    assert await processor.process(Record(completed_value())) is Disposition.COMMIT
+    assert await processor.process(Record(report_value())) is Disposition.COMMIT
     assert events == [
-        ("db_commit", 1),
-        ("send_failed", "report.generated"),
-        ("db_commit", 2),
-        ("send", "report.generated"),
+        ("handled", 1),
+        ("send_failed", "report.finished"),
+        ("send", "report.finished"),
     ]
 
 
 async def test_processor_dlq_publish_failure_requests_redelivery(caplog):
     events: list = []
-    service = FakeReportService(events, errors=[InvalidEventError("x")])
-    producer = FakeProducer(events, fail_topics=("interview.completed.dlq",))
-    processor = report_processor(service, producer)
+    handler = FakeReportHandler(events, errors=[InvalidEventError("x")])
+    producer = FakeProducer(events, fail_topics=("report.requested.dlq",))
+    processor = report_processor(handler, producer)
 
     with caplog.at_level("ERROR", logger="app.consumers.processor"):
-        assert await processor.process(Record(completed_value())) is Disposition.REDELIVER
+        assert await processor.process(Record(report_value())) is Disposition.REDELIVER
 
-    assert service.dead_calls == 0  # 적재 실패면 훅도 부르지 않는다
+    assert handler.dead_calls == 0  # 적재 실패면 훅도 부르지 않는다
     assert not [r for r in caplog.records if getattr(r, "dlqTopic", None)]
 
 
 async def test_processor_dead_letter_hook_is_retried_then_given_up():
     events: list = []
     sleep = RecordingSleep()
-    service = FakeReportService(events, errors=[InvalidEventError("x")])
-    producer = FakeProducer(events, fail_topics=("report.generated",))
-    processor = report_processor(service, producer, sleep=sleep)
+    handler = FakeReportHandler(
+        events, errors=[InvalidEventError("x")], hook_errors=[RuntimeError("x")] * 4
+    )
+    producer = FakeProducer(events)
+    processor = report_processor(handler, producer, sleep=sleep)
 
-    assert await processor.process(Record(completed_value())) is Disposition.COMMIT
-    assert service.dead_calls == 4
+    assert await processor.process(Record(report_value())) is Disposition.COMMIT
+    assert handler.dead_calls == 4
     assert sleep.delays == [1.0, 2.0, 4.0]
+    assert [sent["topic"] for sent in producer.sent] == ["report.requested.dlq"]
 
 
 async def test_processor_logs_do_not_contain_answer_text(caplog):
     events: list = []
-    service = FakeReportService(events, errors=[RuntimeError("secret answer text")] * 4)
-    processor = report_processor(service, FakeProducer(events))
+    handler = FakeReportHandler(events, errors=[RuntimeError("secret answer text")] * 4)
+    processor = report_processor(handler, FakeProducer(events))
     with caplog.at_level("DEBUG"):
-        await processor.process(Record(completed_value()))
+        await processor.process(Record(report_value()))
     assert "secret answer text" not in caplog.text
-
-
-def answer_processor(service, producer, sleep=no_sleep, **kwargs) -> MessageProcessor:
-    publisher = EventPublisher(producer, send_timeout_seconds=1)
-    return MessageProcessor(
-        AnswerSubmittedHandler(service), publisher, RetryPolicy(), sleep=sleep, **kwargs
-    )
-
-
-async def test_processor_answer_contract_violation_skips_dead_letter_hook(caplog):
-    """answer.submitted 계약 위반(예: 문항 세션 불일치) → DLQ, 문항 FAILED 훅은 부르지 않는다."""
-    events: list = []
-    service = FakeAnswerService(errors=[InvalidEventError("session mismatch")])
-    producer = FakeProducer(events)
-    record = Record(answer_value(), topic="answer.submitted")
-
-    with caplog.at_level("ERROR", logger="app.consumers.processor"):
-        assert await answer_processor(service, producer).process(record) is Disposition.COMMIT
-
-    assert producer.sent[0]["topic"] == "answer.submitted.dlq"
-    assert service.dead == []
-    [dlq_log] = [r for r in caplog.records if getattr(r, "dlqTopic", None)]
-    assert dlq_log.reason == "INVALID_EVENT"
-
-
-async def test_processor_answer_retries_exhausted_runs_dead_letter_hook():
-    events: list = []
-    service = FakeAnswerService(errors=[LLMTimeoutError("t")] * 4)
-    producer = FakeProducer(events)
-    record = Record(answer_value(), topic="answer.submitted")
-
-    assert await answer_processor(service, producer).process(record) is Disposition.COMMIT
-
-    assert service.calls == 4
-    assert producer.sent[0]["headers"][-1] == ("X-Retry-Count", b"3")
-    assert service.dead == [5]
 
 
 async def test_processor_budget_stops_retries_and_sends_actual_retry_count(caplog):
@@ -660,21 +505,21 @@ async def test_processor_budget_stops_retries_and_sends_actual_retry_count(caplo
     예산 480초를 넘었으므로 세 번째 재시도 없이 DLQ, X-Retry-Count는 실제 재시도 횟수 2."""
     events: list = []
     clock = FakeClock()
-    service = SlowFailingReportService(events, clock, attempt_seconds=200)
+    handler = SlowFailingHandler(events, clock, attempt_seconds=200)
     producer = FakeProducer(events)
     processor = report_processor(
-        service, producer, sleep=clock.sleep, budget_seconds=480, clock=clock
+        handler, producer, sleep=clock.sleep, budget_seconds=480, clock=clock
     )
 
     with caplog.at_level("WARNING", logger="app.consumers.processor"):
-        assert await processor.process(Record(completed_value())) is Disposition.COMMIT
+        assert await processor.process(Record(report_value())) is Disposition.COMMIT
 
-    assert service.calls == 3
+    assert handler.calls == 3
     assert clock.delays == [1.0, 2.0]
     dlq = producer.sent[0]
-    assert dlq["topic"] == "interview.completed.dlq"
+    assert dlq["topic"] == "report.requested.dlq"
     assert dlq["headers"][-1] == ("X-Retry-Count", b"2")
-    assert service.dead_calls == 1  # 예산 초과도 DLQ 훅(세션 FAILED)을 부른다
+    assert handler.dead_calls == 1  # 예산 초과도 DLQ 훅(FAILED 결과)을 부른다
     [dlq_log] = [r for r in caplog.records if getattr(r, "dlqTopic", None)]
     assert dlq_log.reason == "BUDGET_EXCEEDED"
     assert dlq_log.retryCount == 2
@@ -684,15 +529,15 @@ async def test_processor_budget_skips_retry_when_backoff_would_exceed_budget():
     """첫 시도가 9.5초 걸렸고 예산 10초 → 1초 대기 뒤엔 예산이 없다 → 기다리지 않고 DLQ(0회)."""
     events: list = []
     clock = FakeClock()
-    service = SlowFailingReportService(events, clock, attempt_seconds=9.5)
+    handler = SlowFailingHandler(events, clock, attempt_seconds=9.5)
     producer = FakeProducer(events)
     processor = report_processor(
-        service, producer, sleep=clock.sleep, budget_seconds=10, clock=clock
+        handler, producer, sleep=clock.sleep, budget_seconds=10, clock=clock
     )
 
-    assert await processor.process(Record(completed_value())) is Disposition.COMMIT
+    assert await processor.process(Record(report_value())) is Disposition.COMMIT
 
-    assert service.calls == 1
+    assert handler.calls == 1
     assert clock.delays == []
     assert producer.sent[0]["headers"][-1] == ("X-Retry-Count", b"0")
 
@@ -700,51 +545,51 @@ async def test_processor_budget_skips_retry_when_backoff_would_exceed_budget():
 async def test_processor_budget_cancels_inflight_attempt():
     """진행 중인 시도도 남은 예산으로 취소된다 → DLQ(0회) → 훅 → FAILED 발행."""
     events: list = []
-    service = HangingReportService(events)
+    handler = HangingHandler(events)
     producer = FakeProducer(events)
-    processor = report_processor(service, producer, budget_seconds=0.05)
+    processor = report_processor(handler, producer, budget_seconds=0.05)
 
-    assert await asyncio.wait_for(processor.process(Record(completed_value())), 5)
+    assert await asyncio.wait_for(processor.process(Record(report_value())), 5)
 
-    assert service.cancelled == 1
-    assert producer.sent[0]["topic"] == "interview.completed.dlq"
+    assert handler.cancelled == 1
+    assert producer.sent[0]["topic"] == "report.requested.dlq"
     assert producer.sent[0]["headers"][-1] == ("X-Retry-Count", b"0")
-    assert service.dead_calls == 1
+    assert handler.dead_calls == 1
     assert json.loads(producer.sent[1]["value"])["payload"]["status"] == "FAILED"
 
 
 async def test_processor_handler_timeout_error_is_retried_not_budget():
-    """처리 중 발생한 TimeoutError(예: 발행 대기 초과)는 예산 초과가 아니라 일반 재시도 대상."""
+    """처리 중 발생한 TimeoutError는 예산 초과가 아니라 일반 재시도 대상."""
     events: list = []
     sleep = RecordingSleep()
-    service = FakeReportService(events, errors=[TimeoutError()])
-    processor = report_processor(service, FakeProducer(events), sleep=sleep, budget_seconds=480)
+    handler = FakeReportHandler(events, errors=[TimeoutError()])
+    processor = report_processor(handler, FakeProducer(events), sleep=sleep, budget_seconds=480)
 
-    assert await processor.process(Record(completed_value())) is Disposition.COMMIT
-    assert service.calls == 2
+    assert await processor.process(Record(report_value())) is Disposition.COMMIT
+    assert handler.calls == 2
     assert sleep.delays == [1.0]
 
 
 async def test_processor_outer_cancel_propagates_without_dlq():
     """리밸런스·종료로 바깥에서 취소하면 예산 초과로 바꾸지 않고 그대로 취소된다."""
     events: list = []
-    service = HangingReportService(events)
+    handler = HangingHandler(events)
     producer = FakeProducer(events)
-    processor = report_processor(service, producer, budget_seconds=480)
+    processor = report_processor(handler, producer, budget_seconds=480)
 
-    task = asyncio.create_task(processor.process(Record(completed_value())))
-    await service.entered.wait()
+    task = asyncio.create_task(processor.process(Record(report_value())))
+    await handler.entered.wait()
     task.cancel()
     with pytest.raises(asyncio.CancelledError):
         await task
-    assert service.cancelled == 1
+    assert handler.cancelled == 1
     assert producer.sent == []
-    assert service.dead_calls == 0
+    assert handler.dead_calls == 0
 
 
 def test_processor_rejects_non_positive_budget():
     with pytest.raises(ValueError):
-        report_processor(FakeReportService([]), FakeProducer([]), budget_seconds=0)
+        report_processor(FakeReportHandler([]), FakeProducer([]), budget_seconds=0)
 
 
 # --- PartitionedConsumerLoop ------------------------------------------------------
@@ -762,22 +607,20 @@ async def test_loop_pauses_processes_in_order_commits_after_publish_then_resumes
     events: list = []
     consumer = FakeConsumer(events)
     producer = FakeProducer(events)
-    processor = report_processor(FakeReportService(events), producer)
+    processor = report_processor(FakeReportHandler(events), producer)
     loop = PartitionedConsumerLoop(consumer, processor, sleep=no_sleep)
 
-    loop.dispatch(
-        {TP: [Record(completed_value(), offset=10), Record(completed_value(), offset=11)]}
-    )
+    loop.dispatch({TP: [Record(report_value(), offset=10), Record(report_value(), offset=11)]})
     assert TP in consumer.paused
     await wait_idle(loop)
 
     assert events == [
         ("pause", 1),
-        ("db_commit", 1),
-        ("send", "report.generated"),
+        ("handled", 1),
+        ("send", "report.finished"),
         ("commit", 1, 11),
-        ("db_commit", 2),
-        ("send", "report.generated"),
+        ("handled", 2),
+        ("send", "report.finished"),
         ("commit", 1, 12),
         ("resume", 1),
     ]
@@ -787,18 +630,16 @@ async def test_loop_pauses_processes_in_order_commits_after_publish_then_resumes
 async def test_loop_redelivery_seeks_back_without_commit():
     events: list = []
     consumer = FakeConsumer(events)
-    service = FakeReportService(events, errors=[InvalidEventError("x")])
-    producer = FakeProducer(events, fail_topics=("interview.completed.dlq",))
-    loop = PartitionedConsumerLoop(consumer, report_processor(service, producer), sleep=no_sleep)
+    handler = FakeReportHandler(events, errors=[InvalidEventError("x")])
+    producer = FakeProducer(events, fail_topics=("report.requested.dlq",))
+    loop = PartitionedConsumerLoop(consumer, report_processor(handler, producer), sleep=no_sleep)
 
-    loop.dispatch(
-        {TP: [Record(completed_value(), offset=20), Record(completed_value(), offset=21)]}
-    )
+    loop.dispatch({TP: [Record(report_value(), offset=20), Record(report_value(), offset=21)]})
     await wait_idle(loop)
 
     assert consumer.commits == []
     assert consumer.seeks == [(TP, 20)]
-    assert service.calls == 1  # 뒤 메시지는 처리하지 않는다(순서 유지)
+    assert handler.calls == 1  # 뒤 메시지는 처리하지 않는다(순서 유지)
     assert consumer.resumed == [TP]
 
 
@@ -807,16 +648,16 @@ async def test_loop_revoke_cancels_inflight_and_never_commits():
     consumer = FakeConsumer(events)
     gate = asyncio.Event()
 
-    class SlowService(FakeReportService):
-        async def process(self, event_id, payload):
+    class SlowHandler(FakeReportHandler):
+        async def handle(self, envelope):
             await gate.wait()
-            return await super().process(event_id, payload)
+            return await super().handle(envelope)
 
-    service = SlowService(events)
+    handler = SlowHandler(events)
     loop = PartitionedConsumerLoop(
-        consumer, report_processor(service, FakeProducer(events)), sleep=no_sleep
+        consumer, report_processor(handler, FakeProducer(events)), sleep=no_sleep
     )
-    loop.dispatch({TP: [Record(completed_value(), offset=30)]})
+    loop.dispatch({TP: [Record(report_value(), offset=30)]})
     await asyncio.sleep(0)
 
     await loop.on_partitions_revoked([TP])
@@ -825,7 +666,7 @@ async def test_loop_revoke_cancels_inflight_and_never_commits():
 
     assert loop.inflight_partitions == set()
     assert consumer.commits == []
-    assert service.calls == 0
+    assert handler.calls == 0
     assert consumer.resumed == []  # 해제된 파티션은 resume하지 않는다
 
 
@@ -833,13 +674,13 @@ async def test_loop_stops_partition_when_commit_rejected():
     events: list = []
     consumer = FakeConsumer(events)
     consumer.commit_error = CommitFailedError("rebalanced")
-    service = FakeReportService(events)
+    handler = FakeReportHandler(events)
     loop = PartitionedConsumerLoop(
-        consumer, report_processor(service, FakeProducer(events)), sleep=no_sleep
+        consumer, report_processor(handler, FakeProducer(events)), sleep=no_sleep
     )
-    loop.dispatch({TP: [Record(completed_value(), offset=1), Record(completed_value(), offset=2)]})
+    loop.dispatch({TP: [Record(report_value(), offset=1), Record(report_value(), offset=2)]})
     await wait_idle(loop)
-    assert service.calls == 1
+    assert handler.calls == 1
 
 
 async def test_loop_processes_partitions_concurrently():
@@ -848,20 +689,20 @@ async def test_loop_processes_partitions_concurrently():
     started: list[int] = []
     gate = asyncio.Event()
 
-    class BlockingService(FakeReportService):
-        async def process(self, event_id, payload):
+    class BlockingHandler(FakeReportHandler):
+        async def handle(self, envelope):
             started.append(1)
             await gate.wait()
-            return await super().process(event_id, payload)
+            return await super().handle(envelope)
 
     loop = PartitionedConsumerLoop(
         consumer,
-        report_processor(BlockingService(events), FakeProducer(events)),
+        report_processor(BlockingHandler(events), FakeProducer(events)),
         sleep=no_sleep,
     )
     tp0, tp2 = TopicPartition(TOPIC, 0), TopicPartition(TOPIC, 2)
-    loop.dispatch({tp0: [Record(completed_value(), partition=0)]})
-    loop.dispatch({tp2: [Record(completed_value(), partition=2)]})
+    loop.dispatch({tp0: [Record(report_value(), partition=0)]})
+    loop.dispatch({tp2: [Record(report_value(), partition=2)]})
     for _ in range(10):
         await asyncio.sleep(0)
     assert len(started) == 2
@@ -876,10 +717,10 @@ async def test_loop_run_keeps_polling_while_processing():
     events: list = []
     gate = asyncio.Event()
 
-    class BlockingService(FakeReportService):
-        async def process(self, event_id, payload):
+    class BlockingHandler(FakeReportHandler):
+        async def handle(self, envelope):
             await gate.wait()
-            return await super().process(event_id, payload)
+            return await super().handle(envelope)
 
     polls = 0
 
@@ -889,10 +730,10 @@ async def test_loop_run_keeps_polling_while_processing():
             polls += 1
             return await super().getmany(timeout_ms=1)
 
-    consumer = CountingConsumer(events, batches=[{TP: [Record(completed_value())]}])
+    consumer = CountingConsumer(events, batches=[{TP: [Record(report_value())]}])
     loop = PartitionedConsumerLoop(
         consumer,
-        report_processor(BlockingService(events), FakeProducer(events)),
+        report_processor(BlockingHandler(events), FakeProducer(events)),
         poll_timeout_ms=1,
         sleep=no_sleep,
     )
@@ -913,14 +754,14 @@ async def test_loop_shutdown_cancels_without_commit():
     consumer = FakeConsumer(events)
     gate = asyncio.Event()
 
-    class SlowService(FakeReportService):
-        async def process(self, event_id, payload):
+    class SlowHandler(FakeReportHandler):
+        async def handle(self, envelope):
             await gate.wait()
 
     loop = PartitionedConsumerLoop(
-        consumer, report_processor(SlowService(events), FakeProducer(events)), sleep=no_sleep
+        consumer, report_processor(SlowHandler(events), FakeProducer(events)), sleep=no_sleep
     )
-    loop.dispatch({TP: [Record(completed_value())]})
+    loop.dispatch({TP: [Record(report_value())]})
     await asyncio.sleep(0)
     await loop.shutdown()
     assert consumer.commits == []
@@ -943,9 +784,9 @@ async def test_worker_reconnects_after_start_failure():
         return consumer
 
     worker = ConsumerWorker(
-        group_id="ai-report-generator",
+        group_id="ai-report-worker",
         consumer_factory=factory,
-        processor=report_processor(FakeReportService(events), FakeProducer(events)),
+        processor=report_processor(FakeReportHandler(events), FakeProducer(events)),
         poll_timeout_ms=1,
         sleep=sleep,
     )
@@ -974,11 +815,7 @@ async def test_runtime_starts_producer_with_retry_then_consumers_and_stops_in_or
         return created[group_id]
 
     runtime = KafkaRuntime(
-        answer_service=FakeAnswerService(),
-        report_service=FakeReportService(events),
         request_service=RequestService(FakeRepository([]), FakeLLMAdapter()),
-        answer_group="ai-answer-analyzer",
-        report_group="ai-report-generator",
         retry_policy=RetryPolicy(),
         producer_factory=lambda: producer,
         consumer_factory=consumer_factory,
@@ -988,14 +825,7 @@ async def test_runtime_starts_producer_with_retry_then_consumers_and_stops_in_or
     await runtime.start()
     await runtime.wait_until_consuming(2)
     assert sleep.delays == [1.0, 2.0]  # Producer 기동 재시도 백오프
-    assert set(created) == {
-        "ai-answer-analyzer",
-        "ai-report-generator",
-        "ai-scoring-worker",
-        "ai-report-worker",
-    }
-    assert created["ai-answer-analyzer"].subscribed[0] == ["answer.submitted"]
-    assert created["ai-report-generator"].subscribed[0] == ["interview.completed"]
+    assert set(created) == {"ai-scoring-worker", "ai-report-worker"}
     assert created["ai-scoring-worker"].subscribed[0] == ["scoring.requested"]
     assert created["ai-report-worker"].subscribed[0] == ["report.requested"]
 
@@ -1009,7 +839,6 @@ async def test_build_kafka_runtime_reads_message_budget_from_settings():
     settings = Settings(kafka_message_budget_seconds=123.0)
     runtime = build_kafka_runtime(
         settings,
-        pool=object(),  # 서비스는 Consumer가 메시지를 받을 때만 DB를 쓴다
         knowledge=object(),
         llm=object(),
         producer_factory=lambda: FakeProducer(events),
@@ -1019,6 +848,6 @@ async def test_build_kafka_runtime_reads_message_budget_from_settings():
     await runtime.start()
     try:
         await runtime.wait_until_consuming(2)
-        assert [worker._processor.budget_seconds for worker in runtime.workers] == [123.0] * 4
+        assert [worker._processor.budget_seconds for worker in runtime.workers] == [123.0] * 2
     finally:
         await runtime.stop()
