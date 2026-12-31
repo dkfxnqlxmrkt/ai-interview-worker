@@ -144,7 +144,7 @@ class Ctx:
 
 
 @pytest_asyncio.fixture(scope="module", loop_scope="session")
-async def ctx(kafka_bootstrap, postgres, pool) -> AsyncIterator[Ctx]:
+async def ctx(kafka_bootstrap, postgres, pool, knowledge_repo) -> AsyncIterator[Ctx]:
     settings = postgres.settings(
         kafka_bootstrap_servers=kafka_bootstrap,
         kafka_consumers_enabled=True,
@@ -155,7 +155,7 @@ async def ctx(kafka_bootstrap, postgres, pool) -> AsyncIterator[Ctx]:
         report_pending_poll_seconds=0.05,
     )
     llm = RaceLLM()
-    runtime = build_kafka_runtime(settings, pool, llm, poll_timeout_ms=200)
+    runtime = build_kafka_runtime(settings, pool, knowledge_repo, llm, poll_timeout_ms=200)
     producer = AIOKafkaProducer(bootstrap_servers=kafka_bootstrap)
     await producer.start()
     await runtime.start()

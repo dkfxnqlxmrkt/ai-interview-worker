@@ -154,3 +154,13 @@ async def test_find_by_question_text_orders_by_idx() -> None:
     sql, params = pool.calls[0]
     assert "ORDER BY idx" in sql
     assert params["question_text"] == "살면서 힘들었던 점은?"
+
+
+async def test_find_by_idx_returns_item_or_none() -> None:
+    pool = FakePool([ROW])
+    item = await PgKnowledgeRepository(pool).find_by_idx(306)  # type: ignore[arg-type]
+    assert item is not None and item.idx == 306
+    sql, params = pool.calls[0]
+    assert "embedding" not in sql
+    assert params == {"idx": 306}
+    assert await PgKnowledgeRepository(FakePool([])).find_by_idx(1) is None  # type: ignore[arg-type]

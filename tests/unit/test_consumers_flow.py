@@ -999,6 +999,7 @@ async def test_build_kafka_runtime_reads_message_budget_from_settings():
     runtime = build_kafka_runtime(
         settings,
         pool=object(),  # 서비스는 Consumer가 메시지를 받을 때만 DB를 쓴다
+        knowledge=object(),
         llm=object(),
         producer_factory=lambda: FakeProducer(events),
         consumer_factory=lambda group_id: FakeConsumer(events),

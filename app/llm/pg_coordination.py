@@ -1,5 +1,8 @@
 """PostgreSQL로 LLM 게이트를 전체 Pod에 공유한다 (AIS-64). 테이블·DDL은 쓰지 않는다.
 
+연결은 Worker DB(`WORKER_DB_*`, 없으면 `DB_*`)에 맺는다. 세션 상태(`PgInterviewRepository`)만
+면접 DB 풀로 읽는다.
+
 연결(Pod당 2개, 일반 풀과 별개. 채점·꼬리질문이 풀을 나눠 쓰지 않게):
 - command: advisory lock 획득·반납, `pg_notify` 발행. 세션 잠금이라 이 연결이 끊기면
   PostgreSQL이 잠금을 푼다(Pod 비정상 종료 포함. 네트워크 단절은 keepalive로 약 25초).
@@ -67,9 +70,9 @@ class _Unavailable(Exception):
 
 
 def build_gate_conninfo(settings: Settings) -> str:
-    """풀과 같은 접속 정보 + 끊긴 연결을 양쪽이 빨리 알아채게 하는 keepalive."""
+    """Worker DB 접속 정보 + 끊긴 연결을 양쪽이 빨리 알아채게 하는 keepalive."""
     return make_conninfo(
-        build_conninfo(settings),
+        build_conninfo(settings.for_worker_db()),
         application_name=APPLICATION_NAME,
         connect_timeout=CONNECT_TIMEOUT_SECONDS,
         keepalives_idle=10,

@@ -4,7 +4,8 @@
 1. processed_events에 있으면 DUPLICATE
 2. 문항 조회. 세션까지 없으면(`user.withdrawn`으로 삭제) 경고 로그 후 SKIPPED.
    세션은 있는데 문항이 없거나 세션이 이벤트와 다르면 InvalidEventError(재시도 없이 DLQ)
-3. COMPLETED·SKIPPED 문항은 채점하지 않는다(멱등성만 기록)
+3. COMPLETED·SKIPPED 문항은 채점하지 않는다(멱등성만 기록).
+   채점할 문항이면 근거 지식(모범 답안·역량)을 Worker DB에서 읽는다(`find_scoring_knowledge`)
 4. claim(PENDING·ANALYZING·FAILED → ANALYZING). 실패하면 SKIPPED
 5. LLM 채점 — 트랜잭션 밖. LLMError는 그대로 던진다(Consumer가 재시도·DLQ 판단)
    세션 게이트가 있으면 먼저 그 세션의 다음 질문 응답(또는 면접 종료, 상한 30s)을 기다린 뒤
@@ -27,9 +28,10 @@ import logging
 from uuid import UUID
 
 from app.consumers.events import AnswerSubmittedPayload, InvalidEventError
-from app.db.interview_repository import AnalysisValues, PgInterviewRepository
+from app.db.interview_repository import AnalysisValues, PgInterviewRepository, QaLogForScoring
 from app.llm.base import AnswerEvaluation, AnswerEvaluationRequest, LLMAdapter
 from app.llm.priority import SessionGate
+from app.rag.base import KnowledgeItem, KnowledgeRepository
 from app.scoring.policy import (
     build_evaluation_request,
     map_emotion_tags,
@@ -60,6 +62,18 @@ def to_analysis_values(
     )
 
 
+async def find_scoring_knowledge(
+    knowledge: KnowledgeRepository, row: QaLogForScoring
+) -> KnowledgeItem | None:
+    """문항의 근거 지식. 번호가 NULL이거나 행이 없으면 None.
+
+    DB 오류는 삼키지 않는다(모범 답안 없이 채점하지 않고 재시도로 보낸다).
+    """
+    if row.knowledge_idx is None:
+        return None
+    return await knowledge.find_by_idx(row.knowledge_idx)
+
+
 def tag_counts(values: AnalysisValues) -> dict[str, int]:
     """로그용 태그 개수 (text는 남기지 않는다)."""
     return {
@@ -72,12 +86,14 @@ class AnswerScoringService:
     def __init__(
         self,
         repository: PgInterviewRepository,
+        knowledge: KnowledgeRepository,
         llm: LLMAdapter,
         consumer_group: str = DEFAULT_ANSWER_CONSUMER_GROUP,
         *,
         session_gate: SessionGate | None = None,
     ) -> None:
         self._repo = repository
+        self._knowledge = knowledge
         self._llm = llm
         self._group = consumer_group
         self._session_gate = session_gate
@@ -107,11 +123,14 @@ class AnswerScoringService:
         if not should_score_answer(row.analysis_status):
             return await self._skip(event_id, qa_log_id, row.analysis_status, log_extra)
 
+        # claim 전에 읽는다. Worker DB 오류로 실패해도 문항이 ANALYZING으로 남지 않는다
+        knowledge = await find_scoring_knowledge(self._knowledge, row)
+
         if not await self._repo.claim_for_analysis(qa_log_id):
             # 조회와 claim 사이에 다른 쪽(리포트 워커)이 끝냈다
             return await self._skip(event_id, qa_log_id, "CLAIM_FAILED", log_extra)
 
-        request = build_evaluation_request(row)
+        request = build_evaluation_request(row, knowledge)
         logger.info(
             "answer evaluation started",
             extra={**log_extra, "answerLength": len(request.answer_text)},

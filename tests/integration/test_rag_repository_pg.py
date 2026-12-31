@@ -1,4 +1,5 @@
-"""PgKnowledgeRepository를 실제 PostgreSQL+pgvector(backend Flyway 스키마)에 붙여 검증한다.
+"""PgKnowledgeRepository를 실제 PostgreSQL+pgvector(Worker DB, 이 레포의 Alembic 스키마)에
+붙여 검증한다.
 
 단위 테스트(tests/unit/test_rag_repository.py)가 확인하지 못한 것: pgvector 타입 등록,
 numpy 벡터 바인딩, 빈 제외 목록의 `::text[]` 캐스팅, 필터·정렬이 실제 SQL에서 맞게 동작하는지.
@@ -38,12 +39,12 @@ DUPLICATE_TEXT = QUESTIONS[3]  # 같은 원문 행을 하나 더 넣는다 (가�
 
 
 @pytest.fixture(scope="module")
-def seeded(postgres):
+def seeded(worker_db):
     """{"main": [idx...], "duplicate": idx, "other_exp": idx, "other_occ": idx}"""
     combos = [COMBO_REPO_SQL, COMBO_REPO_OTHER_EXP, COMBO_REPO_OTHER_OCC]
-    delete_knowledge(postgres.conninfo, combos)
+    delete_knowledge(worker_db.conninfo, combos)
     main_ids = insert_knowledge(
-        postgres.conninfo,
+        worker_db.conninfo,
         [
             SeedRow(
                 OCC,
@@ -58,12 +59,12 @@ def seeded(postgres):
         ],
     )
     (duplicate_id,) = insert_knowledge(
-        postgres.conninfo,
+        worker_db.conninfo,
         [SeedRow(OCC, EXP, DUPLICATE_TEXT, "중복 행의 모범 답안", unit_vector(3))],
     )
     # 다른 조합 행: 질의 벡터(축 0)와 완전히 같은 벡터, 같은 원문. 필터가 없으면 1위가 된다.
     other_exp_id, other_occ_id = insert_knowledge(
-        postgres.conninfo,
+        worker_db.conninfo,
         [
             SeedRow(*COMBO_REPO_OTHER_EXP, QUESTIONS[0], "다른 경력", unit_vector(0)),
             SeedRow(*COMBO_REPO_OTHER_OCC, QUESTIONS[0], "다른 직군", unit_vector(0)),
@@ -75,12 +76,12 @@ def seeded(postgres):
         "other_exp": other_exp_id,
         "other_occ": other_occ_id,
     }
-    delete_knowledge(postgres.conninfo, combos)
+    delete_knowledge(worker_db.conninfo, combos)
 
 
 @pytest.fixture
-def repo(pool) -> PgKnowledgeRepository:
-    return PgKnowledgeRepository(pool)
+def repo(worker_pool) -> PgKnowledgeRepository:
+    return PgKnowledgeRepository(worker_pool)
 
 
 def _query(index: int, noise_axis: int | None = None) -> list[float]:
@@ -95,9 +96,9 @@ def _query(index: int, noise_axis: int | None = None) -> list[float]:
 # --- 풀·타입 등록 ---
 
 
-async def test_pool_registers_pgvector_type(pool) -> None:
+async def test_pool_registers_pgvector_type(worker_pool) -> None:
     """create_pool의 configure가 vector 타입을 등록해 조회 결과가 pgvector 객체로 온다."""
-    async with pool.connection() as conn, conn.cursor() as cur:
+    async with worker_pool.connection() as conn, conn.cursor() as cur:
         await cur.execute("SELECT '[1,2,3]'::vector")
         (value,) = await cur.fetchone()
     assert not isinstance(value, str)
@@ -106,8 +107,8 @@ async def test_pool_registers_pgvector_type(pool) -> None:
     )
 
 
-async def test_pool_binds_numpy_array_as_vector(pool) -> None:
-    async with pool.connection() as conn, conn.cursor() as cur:
+async def test_pool_binds_numpy_array_as_vector(worker_pool) -> None:
+    async with worker_pool.connection() as conn, conn.cursor() as cur:
         await cur.execute(
             "SELECT %(v)s <=> %(v)s, vector_dims(%(v)s)",
             {"v": np.asarray(unit_vector(5), dtype=np.float32)},
@@ -117,17 +118,17 @@ async def test_pool_binds_numpy_array_as_vector(pool) -> None:
     assert dims == 768
 
 
-async def test_pool_connections_have_statement_timeout(pool) -> None:
+async def test_pool_connections_have_statement_timeout(worker_pool) -> None:
     """create_pool이 conninfo options로 세션 statement_timeout을 설정한다 (기본 2000ms)."""
-    async with pool.connection() as conn, conn.cursor() as cur:
+    async with worker_pool.connection() as conn, conn.cursor() as cur:
         await cur.execute("SHOW statement_timeout")
         (value,) = await cur.fetchone()
     assert value == "2s"
 
 
-async def test_statement_timeout_cancels_slow_query(postgres) -> None:
+async def test_statement_timeout_cancels_slow_query(worker_db) -> None:
     """설정값을 줄이면 느린 문장이 서버에서 취소된다(QueryCanceled)."""
-    pool = create_pool(postgres.settings(db_statement_timeout_ms=100))
+    pool = create_pool(worker_db.settings(db_statement_timeout_ms=100))
     await pool.open(wait=True, timeout=10)
     try:
         async with pool.connection() as conn:
@@ -137,9 +138,9 @@ async def test_statement_timeout_cancels_slow_query(postgres) -> None:
         await pool.close()
 
 
-async def test_plain_connection_without_register_cannot_bind_numpy(postgres) -> None:
+async def test_plain_connection_without_register_cannot_bind_numpy(worker_db) -> None:
     """대조군: configure 없이는 numpy 배열을 vector로 보낼 수 없다 (등록이 실제로 필요함)."""
-    async with await psycopg.AsyncConnection.connect(postgres.conninfo) as conn:
+    async with await psycopg.AsyncConnection.connect(worker_db.conninfo) as conn:
         with pytest.raises(psycopg.Error):
             await conn.execute("SELECT %s::vector", (np.asarray(unit_vector(0)),))
 
@@ -319,18 +320,18 @@ SEMANTIC_QUESTIONS = [
 
 
 @pytest.fixture(scope="module")
-async def semantic_seeded(postgres, embedder):
-    delete_knowledge(postgres.conninfo, [COMBO_SEMANTIC])
+async def semantic_seeded(worker_db, embedder):
+    delete_knowledge(worker_db.conninfo, [COMBO_SEMANTIC])
     vectors = [await embedder.embed(text) for text in SEMANTIC_QUESTIONS]
     ids = insert_knowledge(
-        postgres.conninfo,
+        worker_db.conninfo,
         [
             SeedRow(*COMBO_SEMANTIC, text, f"모범 답안 {i}", vector)
             for i, (text, vector) in enumerate(zip(SEMANTIC_QUESTIONS, vectors, strict=True))
         ],
     )
     yield ids
-    delete_knowledge(postgres.conninfo, [COMBO_SEMANTIC])
+    delete_knowledge(worker_db.conninfo, [COMBO_SEMANTIC])
 
 
 @pytest.mark.embedding
@@ -352,11 +353,11 @@ async def test_search_similar_ranks_semantically_closest_first(
 
 
 @pytest.mark.embedding
-async def test_embedder_output_matches_vector_column(pool, embedder) -> None:
+async def test_embedder_output_matches_vector_column(worker_pool, embedder) -> None:
     """실제 모델 출력이 vector(768)에 그대로 바인딩되고 정규화돼 있다."""
     embedding = await embedder.embed(SEMANTIC_QUESTIONS[0])
     assert np.linalg.norm(embedding) == pytest.approx(1.0, abs=1e-4)
-    async with pool.connection() as conn, conn.cursor() as cur:
+    async with worker_pool.connection() as conn, conn.cursor() as cur:
         await cur.execute(
             "SELECT vector_dims(%(v)s::vector), %(v)s::vector <=> %(v)s::vector",
             {"v": np.asarray(embedding, dtype=np.float32)},

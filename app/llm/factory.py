@@ -42,8 +42,8 @@ def wrap_with_priority(
 ) -> PriorityLLMAdapter:
     """꼬리질문 우선 게이트로 감싼다. (app/llm/priority.py)
 
-    `pool`을 주면 PostgreSQL로 전체 Pod를 조율한다(`start()` 호출 필요). 없거나
-    `llm_provider=fake`면 프로세스 안에서만 조율한다.
+    `pool`(면접 DB, 세션 상태 확인용)을 주면 PostgreSQL로 전체 Pod를 조율한다
+    (`start()` 호출 필요). 없거나 `llm_provider=fake`면 프로세스 안에서만 조율한다.
 
     `llm_provider=fake`면 Ollama 경합이 없으므로 delay·quiet·세션 대기·선점 상한을 0으로 둔다.
     (로컬 실행·lifespan 테스트에서 채점·리포트가 불필요하게 늦어지지 않게)

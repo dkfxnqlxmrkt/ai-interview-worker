@@ -25,6 +25,7 @@ from app.llm.base import (
     ReportRequest,
 )
 from app.questions.policy import truncate_answer
+from app.rag.base import KnowledgeItem
 
 SCORE_QUANTUM = Decimal("0.01")
 
@@ -297,8 +298,11 @@ def count_emotions(items: Iterable[QaLogRow]) -> dict[EmotionCategory, int]:
 # --- LLM 요청 구성 -----------------------------------------------------------
 
 
-def build_evaluation_request(row: QaLogForScoring) -> AnswerEvaluationRequest:
+def build_evaluation_request(
+    row: QaLogForScoring, knowledge: KnowledgeItem | None
+) -> AnswerEvaluationRequest:
     """채점 요청. 질문·답변은 DB 값(이벤트 본문 아님), 답변은 길이 제한, NULL 답변은 무응답.
+    근거 지식(`knowledge`)이 없으면 모범 답안·역량 힌트 없이 채점한다.
 
     태그용 문장 목록은 잘린 답변(LLM이 보는 답변)으로 만든다.
     """
@@ -308,8 +312,8 @@ def build_evaluation_request(row: QaLogForScoring) -> AnswerEvaluationRequest:
         experience=Experience(row.experience),
         question_text=row.question_text,
         answer_text=answer,
-        ideal_answer=row.ideal_answer,
-        intent_category=parse_intent_category(row.intent_category),
+        ideal_answer=knowledge.ideal_answer if knowledge else None,
+        intent_category=parse_intent_category(knowledge.intent_category if knowledge else None),
         answer_sentences=split_answer_sentences(answer),
     )
 

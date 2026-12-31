@@ -31,6 +31,7 @@ from app.scoring.policy import (
     waiting_items,
 )
 from app.scoring.race_guard import wait_for_pending
+from tests.fakes import make_item
 
 
 def qa(
@@ -194,17 +195,17 @@ def scoring_row(answer: str | None) -> QaLogForScoring:
         analysis_status="PENDING",
         occupation="ICT",
         experience="NEW",
-        ideal_answer=None,
     )
 
 
 def test_build_evaluation_request_truncates_and_handles_null_answer():
-    long = build_evaluation_request(scoring_row("가" * (ANSWER_MAX_CHARS + 50)))
+    long = build_evaluation_request(scoring_row("가" * (ANSWER_MAX_CHARS + 50)), None)
     assert len(long.answer_text) == ANSWER_MAX_CHARS
     assert long.question_text == "DB 질문"
     assert long.ideal_answer is None
+    assert build_evaluation_request(scoring_row("답"), make_item(3)).ideal_answer == "모범 답안 3"
 
-    assert build_evaluation_request(scoring_row(None)).answer_text == ""
+    assert build_evaluation_request(scoring_row(None), None).answer_text == ""
 
 
 def test_build_report_request():

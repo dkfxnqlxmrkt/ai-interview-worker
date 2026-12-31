@@ -4,6 +4,7 @@ import asyncio
 import logging
 
 import pytest
+from psycopg.conninfo import conninfo_to_dict
 
 from app.core.config import Settings
 from app.core.deadline import bind_processing_deadline, bind_reservation
@@ -295,6 +296,22 @@ async def test_only_real_provider_uses_postgres(provider, expected):
     wrapped = wrap_with_priority(create_llm_adapter(settings), settings, object())
     assert type(wrapped._coordinator) is expected
     await wrapped.aclose()
+
+
+@pytest.mark.parametrize(
+    ("worker_db", "expected"),
+    [
+        ({}, ("interview", "app")),
+        ({"worker_db_name": "worker"}, ("worker", "ai_interview_worker")),
+    ],
+)
+def test_gate_connects_to_worker_db(worker_db, expected):
+    settings = Settings(llm_provider="ollama", db_name="interview", db_user="app", **worker_db)
+    pool = object()
+    coordinator = wrap_with_priority(create_llm_adapter(settings), settings, pool)._coordinator
+    conninfo = conninfo_to_dict(coordinator._conninfo)
+    assert (conninfo["dbname"], conninfo["user"]) == expected
+    assert coordinator._repo._pool is pool  # 세션 상태는 면접 DB 풀로 읽는다
 
 
 async def test_follow_up_works_while_database_is_down(caplog):

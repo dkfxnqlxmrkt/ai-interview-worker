@@ -58,7 +58,7 @@ class QaLogRow:
 
 @dataclass(frozen=True)
 class QaLogForScoring:
-    """문항 채점 입력. 세션의 직군·경력과 근거 지식의 모범 답안(없을 수 있음)을 함께 읽는다."""
+    """문항 채점 입력. 세션의 직군·경력을 함께 읽는다."""
 
     idx: int
     session_idx: int
@@ -69,9 +69,9 @@ class QaLogForScoring:
     analysis_status: str
     occupation: str
     experience: str
-    ideal_answer: str | None
-    # 근거 지식의 intent_category (지식 행이 없거나 NULL이면 None)
-    intent_category: str | None = None
+    # 근거 지식 번호. 지식은 다른 DB(Worker DB)에 있어 KnowledgeRepository.find_by_idx로 읽는다.
+    # FK가 없는 논리 참조라 행이 없을 수 있다
+    knowledge_idx: int | None = None
 
 
 class IncompleteReportError(Exception):
@@ -173,13 +173,11 @@ FROM interview_sessions s
 WHERE s.idx = %(session_idx)s
 """
 
-# knowledge_idx는 FK가 없는 논리 참조라 지식 행이 없을 수 있다 → LEFT JOIN
 GET_QA_LOG_FOR_SCORING_SQL = """
 SELECT q.idx, q.session_idx, q.step, q.question_type, q.question_text, q.answer_text,
-       q.analysis_status, s.occupation, s.experience, k.ideal_answer, k.intent_category
+       q.analysis_status, s.occupation, s.experience, q.knowledge_idx
 FROM interview_qa_logs q
 JOIN interview_sessions s ON s.idx = q.session_idx
-LEFT JOIN interview_knowledge k ON k.idx = q.knowledge_idx
 WHERE q.idx = %(qa_log_idx)s
 """
 
@@ -279,8 +277,7 @@ def _qa_log_for_scoring(row: Mapping[str, Any]) -> QaLogForScoring:
         analysis_status=row["analysis_status"],
         occupation=row["occupation"],
         experience=row["experience"],
-        ideal_answer=row["ideal_answer"],
-        intent_category=row.get("intent_category"),
+        knowledge_idx=row["knowledge_idx"],
     )
 
 
